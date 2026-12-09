@@ -9,15 +9,21 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <algorithm>
 #include <cstdarg>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <cstdio>
 #include <cstdio>
 #include <string>
 #include <vector>
 
 #include "recipe_layout.h"
+
+#include "../third_party/duktape/duktape.h"
 
 namespace {
 
@@ -173,7 +179,30 @@ void writeRecipeList(const std::vector<std::string>& paths) {
               paths.size());
 }
 
+template <typename T>
+bool writeField(const void* element, std::uint32_t offset, const T& value) {
+    if (element == nullptr || !readablePointer(element)) {
+        return false;
+    }
+    auto* target = const_cast<unsigned char*>(
+        static_cast<const unsigned char*>(element) + offset);
+    if (!readablePointer(target)) {
+        return false;
+    }
+    std::memcpy(target, &value, sizeof(T));
+    return true;
+}
+
+template <typename T>
+T readField(const void* base, std::uint32_t offset) {
+    T value{};
+    std::memcpy(&value, static_cast<const unsigned char*>(base) + offset, sizeof(T));
+    return value;
+}
+
 void dumpRecipeDetails(int limit);
+void initScripts();
+void runScripts();
 
 void probeRecipes() {
     if (g_engineSlot != nullptr && *g_engineSlot != nullptr) {
@@ -199,12 +228,47 @@ void probeRecipes() {
         const std::string path = objectPath(first);
         logFormat(SN2_LOG_INFO, "probe: first path '%s'", path.c_str());
     }
+    if (recipes.num > 0) {
+        const auto* first = static_cast<const unsigned char*>(recipes.data);
+        const void* recipe = *reinterpret_cast<void* const*>(first);
+        if (recipe != nullptr) {
+            const void* output = nullptr;
+            FArray array{};
+            std::memcpy(&array, static_cast<const unsigned char*>(recipe) +
+                                    sn2kube::layout::UUWECraftingRecipe::Output,
+                        sizeof(array));
+            logFormat(SN2_LOG_INFO, "probe: write test array data=%p num=%d",
+                      array.data, array.num);
+            if (array.data != nullptr && array.num > 0) {
+                output = array.data;
+            }
+            if (output == nullptr) {
+                logLine(SN2_LOG_WARN, "probe: write test skipped (no output)");
+            } else {
+                const int original = readField<int>(
+                    output, sn2kube::layout::FCraftingRecipeOutput::NumItems);
+                const bool wrote = writeField<int>(
+                    output, sn2kube::layout::FCraftingRecipeOutput::NumItems,
+                    original + 1);
+                const int after = readField<int>(
+                    output, sn2kube::layout::FCraftingRecipeOutput::NumItems);
+                writeField<int>(output, sn2kube::layout::FCraftingRecipeOutput::NumItems,
+                                original);
+                logFormat(SN2_LOG_INFO,
+                          "probe: write test %s (count %d -> %d, restored)",
+                          wrote && after == original + 1 ? "ok" : "FAILED", original,
+                          after);
+            }
+        }
+    }
     logLine(SN2_LOG_INFO, "probe: freeing array");
     if (g_free != nullptr) {
         g_free(recipes.data);
     }
     writeRecipeList(gatherRecipes());
     dumpRecipeDetails(5);
+    initScripts();
+    runScripts();
     logLine(SN2_LOG_INFO, "probe: done");
 }
 
@@ -332,6 +396,329 @@ void dumpRecipeDetails(int limit) {
     }
 }
 
+const void* findRecipeByFilter(const std::string& filter) {
+    if (g_getAllRecipes == nullptr) {
+        return nullptr;
+    }
+    FArray recipes{};
+    g_getAllRecipes(&recipes);
+    if (recipes.data == nullptr || recipes.num <= 0 || !readablePointer(recipes.data)) {
+        return nullptr;
+    }
+    const void* found = nullptr;
+    auto** items = static_cast<void**>(recipes.data);
+    for (int32_t i = 0; i < recipes.num && found == nullptr; ++i) {
+        const std::string path = objectPath(items[i]);
+        if (path.find(filter) != std::string::npos) {
+            found = items[i];
+        }
+    }
+    if (g_free != nullptr) {
+        g_free(recipes.data);
+    }
+    return found;
+}
+
+bool writeArrayCount(const void* recipe, std::uint32_t array_offset,
+                     std::uint32_t stride, int index, int count) {
+    const auto* field = static_cast<const unsigned char*>(recipe) + array_offset;
+    FArray array{};
+    std::memcpy(&array, field, sizeof(array));
+    if (array.data == nullptr || index < 0 || index >= array.num) {
+        return false;
+    }
+    const auto* element = static_cast<const unsigned char*>(array.data) +
+                          static_cast<std::size_t>(index) * stride;
+    return writeField<int>(element, 0x28, count);
+}
+
+// --- script layer ------------------------------------------------------
+duk_context* g_ctx = nullptr;
+bool g_scripts_ran = false;
+std::string g_scripts_dir;
+
+std::string jsString(duk_context* ctx, duk_idx_t index) {
+    const char* text = duk_safe_to_string(ctx, index);
+    return text != nullptr ? text : "";
+}
+
+void pushFunction(duk_context* ctx, const char* name, duk_c_function fn, duk_idx_t nargs) {
+    duk_push_c_function(ctx, fn, nargs);
+    duk_put_prop_string(ctx, -2, name);
+}
+
+std::string pluginDirUtf8() {
+    const std::wstring dir = pluginDirectory();
+    const int size = WideCharToMultiByte(CP_UTF8, 0, dir.c_str(), -1, nullptr, 0,
+                                         nullptr, nullptr);
+    if (size <= 1) {
+        return {};
+    }
+    std::string out(static_cast<std::size_t>(size - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, dir.c_str(), -1, out.data(), size, nullptr,
+                        nullptr);
+    return out;
+}
+
+void pushRecipeObject(duk_context* ctx, const RecipeSummary& summary) {
+    duk_push_object(ctx);
+    duk_push_string(ctx, summary.name.c_str());
+    duk_put_prop_string(ctx, -2, "name");
+    duk_push_number(ctx, summary.crafting_time);
+    duk_put_prop_string(ctx, -2, "time");
+    auto pushItems = [&](const char* key,
+                         const std::vector<std::pair<std::string, int>>& items) {
+        duk_push_array(ctx);
+        for (duk_uarridx_t i = 0; i < items.size(); ++i) {
+            duk_push_object(ctx);
+            duk_push_string(ctx, items[i].first.c_str());
+            duk_put_prop_string(ctx, -2, "item");
+            duk_push_int(ctx, items[i].second);
+            duk_put_prop_string(ctx, -2, "count");
+            duk_put_prop_index(ctx, -2, i);
+        }
+        duk_put_prop_string(ctx, -2, key);
+    };
+    pushItems("outputs", summary.outputs);
+    pushItems("requirements", summary.requirements);
+}
+
+int collectRecipes(std::vector<const void*>* recipes) {
+    if (g_getAllRecipes == nullptr) {
+        return -1;
+    }
+    FArray array{};
+    g_getAllRecipes(&array);
+    if (array.data == nullptr || array.num < 0 || array.num > 1000000 ||
+        !readablePointer(array.data)) {
+        return -1;
+    }
+    auto** items = static_cast<void**>(array.data);
+    recipes->assign(items, items + array.num);
+    if (g_free != nullptr) {
+        g_free(array.data);
+    }
+    return array.num;
+}
+
+duk_ret_t jsLog(duk_context* ctx) {
+    if (duk_get_top(ctx) >= 1) {
+        logLine(SN2_LOG_INFO, jsString(ctx, 0));
+    }
+    return 0;
+}
+
+duk_ret_t jsRecipeCount(duk_context* ctx) {
+    std::vector<const void*> recipes;
+    const int count = collectRecipes(&recipes);
+    duk_push_int(ctx, count < 0 ? 0 : count);
+    return 1;
+}
+
+duk_ret_t jsRecipes(duk_context* ctx) {
+    const std::string filter = duk_get_top(ctx) >= 1 ? jsString(ctx, 0) : "";
+    std::vector<const void*> recipes;
+    if (collectRecipes(&recipes) < 0) {
+        duk_push_array(ctx);
+        return 1;
+    }
+    duk_push_array(ctx);
+    duk_uarridx_t out = 0;
+    for (const void* recipe : recipes) {
+        RecipeSummary summary;
+        if (!readRecipe(recipe, &summary)) {
+            continue;
+        }
+        if (!filter.empty() && summary.name.find(filter) == std::string::npos) {
+            continue;
+        }
+        pushRecipeObject(ctx, summary);
+        duk_put_prop_index(ctx, -2, out++);
+    }
+    return 1;
+}
+
+duk_ret_t jsSetOutput(duk_context* ctx) {
+    if (duk_get_top(ctx) < 3) {
+        duk_push_false(ctx);
+        return 1;
+    }
+    const std::string filter = jsString(ctx, 0);
+    const int index = duk_get_int(ctx, 1);
+    const int count = duk_get_int(ctx, 2);
+    const void* recipe = findRecipeByFilter(filter);
+    duk_push_boolean(ctx, recipe != nullptr &&
+                          writeArrayCount(recipe, sn2kube::layout::UUWECraftingRecipe::Output,
+                                          sn2kube::layout::FCraftingRecipeOutput::Size,
+                                          index, count));
+    return 1;
+}
+
+duk_ret_t jsSetRequirement(duk_context* ctx) {
+    if (duk_get_top(ctx) < 3) {
+        duk_push_false(ctx);
+        return 1;
+    }
+    const std::string filter = jsString(ctx, 0);
+    const int index = duk_get_int(ctx, 1);
+    const int count = duk_get_int(ctx, 2);
+    const void* recipe = findRecipeByFilter(filter);
+    duk_push_boolean(ctx, recipe != nullptr &&
+                          writeArrayCount(recipe,
+                                          sn2kube::layout::UUWECraftingRecipe::Requirements,
+                                          sn2kube::layout::FCraftingRecipeRequirement::Size,
+                                          index, count));
+    return 1;
+}
+
+duk_ret_t jsSetTime(duk_context* ctx) {
+    if (duk_get_top(ctx) < 2) {
+        duk_push_false(ctx);
+        return 1;
+    }
+    const std::string filter = jsString(ctx, 0);
+    const float seconds = static_cast<float>(duk_get_number(ctx, 1));
+    const void* recipe = findRecipeByFilter(filter);
+    duk_push_boolean(ctx, recipe != nullptr &&
+                          writeField<float>(recipe,
+                                            sn2kube::layout::UUWECraftingRecipe::CraftingTime,
+                                            seconds));
+    return 1;
+}
+
+void runScripts() {
+    if (g_ctx == nullptr) {
+        return;
+    }
+    g_scripts_ran = false;
+    const std::wstring dir = pluginDirectory() + L"\\scripts";
+    std::error_code ec;
+    std::vector<std::filesystem::path> files;
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (ec) {
+            break;
+        }
+        const auto& path = entry.path();
+        if (path.extension() == L".js" && entry.is_regular_file()) {
+            files.push_back(path);
+        }
+    }
+    std::sort(files.begin(), files.end());
+    if (files.empty()) {
+        logLine(SN2_LOG_INFO, "scripts: no .js files in mods/kubejs/scripts");
+        return;
+    }
+    for (const auto& path : files) {
+        std::ifstream in(path, std::ios::binary);
+        if (!in) {
+            continue;
+        }
+        std::string source((std::istreambuf_iterator<char>(in)),
+                           std::istreambuf_iterator<char>());
+        const std::string name = path.filename().string();
+        duk_push_string(g_ctx, name.c_str());
+        const int rc = duk_pcompile_lstring_filename(g_ctx, 0, source.c_str(),
+                                                     source.size());
+        if (rc != 0) {
+            logLine(SN2_LOG_ERROR, "script compile error in " + name + ": " +
+                                       jsString(g_ctx, -1));
+            duk_pop(g_ctx);
+            continue;
+        }
+        const int call = duk_pcall(g_ctx, 0);
+        if (call != 0) {
+            logLine(SN2_LOG_ERROR, "script error in " + name + ": " +
+                                       jsString(g_ctx, -1));
+            duk_pop(g_ctx);
+        } else {
+            duk_pop(g_ctx);
+            logFormat(SN2_LOG_INFO, "script %s ran", name.c_str());
+        }
+    }
+    logFormat(SN2_LOG_INFO, "scripts: ran %zu file(s)", files.size());
+}
+
+void initScripts() {
+    if (g_ctx != nullptr) {
+        return;
+    }
+    g_ctx = duk_create_heap_default();
+    if (g_ctx == nullptr) {
+        logLine(SN2_LOG_ERROR, "cannot create the JavaScript heap");
+        return;
+    }
+    duk_push_global_object(g_ctx);
+    duk_push_object(g_ctx);
+    pushFunction(g_ctx, "log", &jsLog, 1);
+    pushFunction(g_ctx, "recipeCount", &jsRecipeCount, 0);
+    pushFunction(g_ctx, "recipes", &jsRecipes, 1);
+    pushFunction(g_ctx, "setOutput", &jsSetOutput, 3);
+    pushFunction(g_ctx, "setRequirement", &jsSetRequirement, 3);
+    pushFunction(g_ctx, "setTime", &jsSetTime, 2);
+    duk_put_prop_string(g_ctx, -2, "sn2");
+    duk_pop(g_ctx);
+    logLine(SN2_LOG_INFO, "script engine ready (duktape)");
+}
+
+void say(const std::string& text) {
+    if (g_api != nullptr && g_api->print != nullptr) {
+        g_api->print(text.c_str());
+    }
+}
+
+void commandKubejs(int argc, const char* const* argv, void*) {
+    const std::string sub = argc > 1 && argv[1] != nullptr ? argv[1] : "";
+    if (sub == "reload") {
+        initScripts();
+        runScripts();
+        say("scripts reloaded");
+        return;
+    }
+    say("kubejs: use 'kubejs reload' after editing mods/kubejs/scripts/*.js");
+}
+
+void commandRecipeSet(int argc, const char* const* argv, void*) {
+    if (argc < 5 || argv[1] == nullptr) {
+        say("usage: recipe-set <filter> out|req <index> <count>");
+        say("       recipe-set <filter> time <seconds>");
+        return;
+    }
+    const std::string filter = argv[1];
+    const std::string field = argv[2] != nullptr ? argv[2] : "";
+    const void* recipe = findRecipeByFilter(filter);
+    if (recipe == nullptr) {
+        say("no recipe matches '" + filter + "'");
+        return;
+    }
+    if (field == "time") {
+        const double seconds = std::atof(argv[3]);
+        const auto value = static_cast<float>(seconds);
+        if (writeField<float>(recipe, sn2kube::layout::UUWECraftingRecipe::CraftingTime,
+                              value)) {
+            say("crafting time set");
+        } else {
+            say("write failed");
+        }
+        return;
+    }
+    if (argc < 5) {
+        say("usage: recipe-set <filter> out|req <index> <count>");
+        return;
+    }
+    const int index = std::atoi(argv[3]);
+    const int count = std::atoi(argv[4]);
+    const bool outputs = field == "out";
+    const std::uint32_t offset = outputs ? sn2kube::layout::UUWECraftingRecipe::Output
+                                         : sn2kube::layout::UUWECraftingRecipe::Requirements;
+    const std::uint32_t stride = outputs ? sn2kube::layout::FCraftingRecipeOutput::Size
+                                         : sn2kube::layout::FCraftingRecipeRequirement::Size;
+    if (writeArrayCount(recipe, offset, stride, index, count)) {
+        say("recipe updated");
+    } else {
+        say("write failed (index out of range?)");
+    }
+}
+
 void commandRecipeDetails(int argc, const char* const* argv, void*) {
     int limit = 10;
     if (argc > 1 && argv[1] != nullptr) {
@@ -427,6 +814,11 @@ SN2_PLUGIN_ENTRY(api) {
                           nullptr);
     api->register_command("recipe-detail", "print recipe items (optional count)",
                           &commandRecipeDetails, nullptr);
+    api->register_command("kubejs", "kubejs reload - re-run scripts",
+                          &commandKubejs, nullptr);
+    api->register_command("recipe-set",
+                          "edit a recipe: recipe-set <filter> out|req <i> <n>, or time <s>",
+                          &commandRecipeSet, nullptr);
     api->register_command("recipes", "list crafting recipes (optional filter)",
                           &commandRecipes, nullptr);
     api->register_command("recipe-count", "print the crafting recipe count",

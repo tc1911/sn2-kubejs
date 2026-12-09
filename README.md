@@ -3,8 +3,8 @@
 给《深海迷航 2》做配方扩展的脚本层（SN2Loader 插件）。目标是对齐 Minecraft
 KubeJS 的用法：用户/整合包作者写脚本，改现有配方、加新配方。
 
-当前处于 **P1（只读）阶段**：能枚举并读出每条配方的名称、产出、材料、耗时，
-结构体偏移由 PDB 自动生成（`src/recipe_layout.h`）。
+当前处于 **P2（读写 + 脚本）阶段**：内置 duktape，`mods/kubejs/scripts/*.js`
+里的脚本可以读取并修改现有配方的产出、材料与耗时。
 
 ## 现状
 
@@ -21,6 +21,25 @@ KubeJS 的用法：用户/整合包作者写脚本，改现有配方、加新配
 recipe-count
 recipes Axum
 ```
+
+## 脚本
+
+脚本放在 `mods/kubejs/scripts/`，启动时在世界加载后运行一次；改完执行
+`kubejs reload` 重新运行（写入会叠加）。API：
+
+```js
+sn2.log('hello')
+sn2.recipeCount()                 // 265
+sn2.recipes()                     // 全部配方
+sn2.recipes('Graphene')           // 按名称过滤，返回 [{name,time,outputs,requirements}]
+
+sn2.setTime('DA_GrapheneIngot_Processor_Recipe', 30)   // 秒
+sn2.setOutput('DA_CookedPneumoRecipe', 0, 2)          // 配方, 产出下标, 数量
+sn2.setRequirement('DA_CookedPneumoRecipe', 0, 3)     // 配方, 材料下标, 数量
+```
+
+示例见 [`scripts/example.js`](scripts/example.js)。修改直接写进内存里的配方对象，
+合成菜单会立刻采用。
 
 ## 配方结构（自动生成）
 
