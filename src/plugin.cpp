@@ -54,6 +54,9 @@ void** g_engineSlot = nullptr;
 GetPathNameFn g_getPathName = nullptr;
 FreeFn g_free = nullptr;
 GetAssetNameFn g_getAssetName = nullptr;
+GetAllRecipesFn g_originalGetAllRecipes = nullptr;
+thread_local bool g_inGetAll = false;
+std::vector<std::string> g_removed_recipes;
 int32_t g_recipeCount = 0;
 std::atomic<bool> g_dumped{false};
 bool g_verbose = false;
@@ -102,6 +105,41 @@ void logFormat(int level, const char* fmt, ...) {
     std::vsnprintf(buffer, sizeof(buffer), fmt, args);
     va_end(args);
     logLine(level, buffer);
+}
+
+std::string objectPath(const void* object);
+
+void detourGetAllRecipes(FArray* out) {
+    if (g_originalGetAllRecipes == nullptr || out == nullptr) {
+        return;
+    }
+    if (g_inGetAll) {
+        g_originalGetAllRecipes(out);
+        return;
+    }
+    g_inGetAll = true;
+    g_originalGetAllRecipes(out);
+    g_inGetAll = false;
+
+    if (g_removed_recipes.empty() || out->data == nullptr || out->num <= 0) {
+        return;
+    }
+    auto** items = static_cast<void**>(out->data);
+    int32_t kept = 0;
+    for (int32_t i = 0; i < out->num; ++i) {
+        const std::string path = objectPath(items[i]);
+        bool removed = false;
+        for (const std::string& filter : g_removed_recipes) {
+            if (path.find(filter) != std::string::npos) {
+                removed = true;
+                break;
+            }
+        }
+        if (!removed) {
+            items[kept++] = items[i];
+        }
+    }
+    out->num = kept;
 }
 
 std::string objectPath(const void* object) {
@@ -571,6 +609,20 @@ duk_ret_t jsSetRequirement(duk_context* ctx) {
     return 1;
 }
 
+duk_ret_t jsRemoveRecipe(duk_context* ctx) {
+    if (duk_get_top(ctx) < 1) {
+        duk_push_false(ctx);
+        return 1;
+    }
+    const std::string filter = jsString(ctx, 0);
+    if (!filter.empty()) {
+        g_removed_recipes.push_back(filter);
+        logLine(SN2_LOG_INFO, "remove recipe filter: " + filter);
+    }
+    duk_push_boolean(ctx, !filter.empty());
+    return 1;
+}
+
 duk_ret_t jsSetTime(duk_context* ctx) {
     if (duk_get_top(ctx) < 2) {
         duk_push_false(ctx);
@@ -655,6 +707,7 @@ void initScripts() {
     pushFunction(g_ctx, "setOutput", &jsSetOutput, 3);
     pushFunction(g_ctx, "setRequirement", &jsSetRequirement, 3);
     pushFunction(g_ctx, "setTime", &jsSetTime, 2);
+    pushFunction(g_ctx, "removeRecipe", &jsRemoveRecipe, 1);
     duk_put_prop_string(g_ctx, -2, "sn2");
     duk_pop(g_ctx);
     logLine(SN2_LOG_INFO, "script engine ready (duktape)");
@@ -798,6 +851,20 @@ SN2_PLUGIN_ENTRY(api) {
     if (g_getAllRecipes == nullptr || g_getPathName == nullptr || g_free == nullptr) {
         logLine(SN2_LOG_ERROR, "kubejs: recipe symbols missing from the loader table");
         return 3;
+    }
+    if (api->hook_install != nullptr) {
+        void* original = nullptr;
+        if (api->hook_install("USN2AssetRegistry::GetAllCraftingRecipes",
+                              reinterpret_cast<void*>(g_getAllRecipes),
+                              reinterpret_cast<void*>(&detourGetAllRecipes),
+                              &original) == 0) {
+            g_originalGetAllRecipes =
+                reinterpret_cast<GetAllRecipesFn>(original);
+            logLine(SN2_LOG_INFO, "recipe registry hook installed");
+        } else {
+            logLine(SN2_LOG_WARN,
+                    "cannot hook GetAllCraftingRecipes; removal disabled");
+        }
     }
 
     // Always log the recipe count once the world exists; the full list needs

@@ -36,7 +36,11 @@ sn2.recipes('Graphene')           // 按名称过滤，返回 [{name,time,output
 sn2.setTime('DA_GrapheneIngot_Processor_Recipe', 30)   // 秒
 sn2.setOutput('DA_CookedPneumoRecipe', 0, 2)          // 配方, 产出下标, 数量
 sn2.setRequirement('DA_CookedPneumoRecipe', 0, 3)     // 配方, 材料下标, 数量
+sn2.removeRecipe('DA_CookedSeaOliveRecipe')           // 从配方列表里移除（按名称过滤）
 ```
+
+`removeRecipe` 通过挂钩 `USN2AssetRegistry::GetAllCraftingRecipes`，在返回结果里
+过滤掉匹配项；本回合之后所有查询都不再看到该配方。新增配方（克隆资产）尚未实现。
 
 示例见 [`scripts/example.js`](scripts/example.js)。修改直接写进内存里的配方对象，
 合成菜单会立刻采用。
