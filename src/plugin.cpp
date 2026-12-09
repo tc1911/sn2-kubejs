@@ -52,6 +52,15 @@ using GetAssetNameFn = void (*)(const void* self, FString* out);
 using ConstructObjectFn = void* (*)(const void* params);
 using MallocFn = void* (*)(std::size_t size, std::uint32_t alignment);
 using FNameCtorFn = void (*)(void* out, const wchar_t* text);
+
+// TScriptInterface is two pointers, passed by value in R8:R9 for a member
+// function; declaring it explicitly keeps the detour ABI-compatible.
+struct TScriptInterface {
+    void* object;
+    void* interface;
+};
+using StartCraftingFn = void (*)(void* self, void* recipe, TScriptInterface iface,
+                                 void* crafting_component, bool force);
 GetAllRecipesFn g_getAllRecipes = nullptr;
 void** g_engineSlot = nullptr;
 GetPathNameFn g_getPathName = nullptr;
@@ -62,6 +71,10 @@ ConstructObjectFn g_constructObject = nullptr;
 MallocFn g_malloc = nullptr;
 FNameCtorFn g_fnameCtor = nullptr;
 std::vector<const void*> g_added_recipes;
+StartCraftingFn g_originalStartCrafting = nullptr;
+void* g_startCraftingTarget = nullptr;
+bool g_has_tick_callbacks = false;
+bool g_has_craft_callbacks = false;
 thread_local bool g_inGetAll = false;
 std::vector<std::string> g_removed_recipes;
 int32_t g_recipeCount = 0;
@@ -337,13 +350,6 @@ void probeRecipes() {
     logLine(SN2_LOG_INFO, "probe: done");
 }
 
-void worldTickProbe(void* /*world*/, int32_t /*tick_type*/, float /*delta*/,
-                    void* /*user*/) {
-    static std::atomic<bool> done{false};
-    if (!done.exchange(true)) {
-        probeRecipes();
-    }
-}
 
 void commandProbe(int, const char* const*, void*) {
     probeRecipes();
@@ -728,6 +734,105 @@ duk_ret_t jsAddRecipe(duk_context* ctx) {
     return 1;
 }
 
+// --- JS callback storage (duktape stash) ---------------------------------
+const char* kTickStash = "sn2_tick";
+const char* kCraftStash = "sn2_craft";
+
+void stashCallback(duk_context* ctx, const char* key) {
+    const duk_idx_t fn_index = duk_get_top(ctx) - 1;
+    if (fn_index < 0 || !duk_is_function(ctx, fn_index)) {
+        return;
+    }
+    duk_push_heap_stash(ctx);
+    duk_get_prop_string(ctx, -1, key);
+    if (!duk_is_array(ctx, -1)) {
+        duk_pop(ctx);
+        duk_push_array(ctx);
+        duk_dup(ctx, -1);
+        duk_put_prop_string(ctx, -3, key);
+    }
+    const duk_uarridx_t index =
+        static_cast<duk_uarridx_t>(duk_get_length(ctx, -1));
+    duk_dup(ctx, fn_index);
+    duk_put_prop_index(ctx, -2, index);
+    duk_pop_2(ctx);  // array, stash
+}
+
+int callStashed(duk_context* ctx, const char* key) {
+    if (!duk_check_stack(ctx, 8)) {
+        return 0;
+    }
+    const duk_idx_t top = duk_get_top(ctx);
+    duk_push_heap_stash(ctx);
+    duk_get_prop_string(ctx, -1, key);
+    if (!duk_is_array(ctx, -1)) {
+        duk_pop_2(ctx);
+        return 0;
+    }
+    const duk_size_t count = duk_get_length(ctx, -1);
+    int called = 0;
+    for (duk_size_t i = 0; i < count; ++i) {
+        duk_get_prop_index(ctx, -1, static_cast<duk_uarridx_t>(i));
+        if (!duk_is_function(ctx, -1)) {
+            duk_pop(ctx);
+            continue;
+        }
+        // Copy whatever the caller prepared on the stack.
+        for (duk_idx_t a = 0; a < top; ++a) {
+            duk_dup(ctx, a);
+        }
+        if (duk_pcall(ctx, top) == 0) {
+            ++called;
+        } else {
+            logLine(SN2_LOG_ERROR, std::string("js callback error: ") +
+                                       jsString(ctx, -1));
+        }
+        duk_pop(ctx);  // result
+    }
+    duk_set_top(ctx, 0);
+    return called;
+}
+
+void fireCraftStart(const void* recipe) {
+    if (!g_has_craft_callbacks || g_ctx == nullptr || recipe == nullptr) {
+        return;
+    }
+    RecipeSummary summary;
+    if (!readRecipe(recipe, &summary)) {
+        return;
+    }
+    duk_set_top(g_ctx, 0);
+    pushRecipeObject(g_ctx, summary);
+    callStashed(g_ctx, kCraftStash);
+}
+
+void detourStartCrafting(void* self, void* recipe, TScriptInterface iface,
+                         void* crafting_component, bool force) {
+    if (g_originalStartCrafting != nullptr) {
+        g_originalStartCrafting(self, recipe, iface, crafting_component, force);
+    }
+    try {
+        fireCraftStart(recipe);
+    } catch (...) {
+    }
+}
+
+duk_ret_t jsOnTick(duk_context* ctx) {
+    if (duk_get_top(ctx) >= 1) {
+        stashCallback(ctx, kTickStash);
+        g_has_tick_callbacks = true;
+    }
+    return 0;
+}
+
+duk_ret_t jsOnCraftStart(duk_context* ctx) {
+    if (duk_get_top(ctx) >= 1) {
+        stashCallback(ctx, kCraftStash);
+        g_has_craft_callbacks = true;
+    }
+    return 0;
+}
+
 duk_ret_t jsRemoveRecipe(duk_context* ctx) {
     if (duk_get_top(ctx) < 1) {
         duk_push_false(ctx);
@@ -806,7 +911,20 @@ void runScripts() {
             logFormat(SN2_LOG_INFO, "script %s ran", name.c_str());
         }
     }
+    g_scripts_ran = true;
     logFormat(SN2_LOG_INFO, "scripts: ran %zu file(s)", files.size());
+}
+
+void worldTickProbe(void* /*world*/, int32_t /*tick_type*/, float /*delta*/,
+                    void* /*user*/) {
+    static std::atomic<bool> done{false};
+    if (!done.exchange(true)) {
+        probeRecipes();
+    }
+    if (g_scripts_ran && g_has_tick_callbacks && g_ctx != nullptr) {
+        duk_set_top(g_ctx, 0);
+        callStashed(g_ctx, kTickStash);
+    }
 }
 
 void initScripts() {
@@ -828,6 +946,8 @@ void initScripts() {
     pushFunction(g_ctx, "setTime", &jsSetTime, 2);
     pushFunction(g_ctx, "removeRecipe", &jsRemoveRecipe, 1);
     pushFunction(g_ctx, "addRecipe", &jsAddRecipe, 2);
+    pushFunction(g_ctx, "onTick", &jsOnTick, 1);
+    pushFunction(g_ctx, "onCraftStart", &jsOnCraftStart, 1);
     duk_put_prop_string(g_ctx, -2, "sn2");
     duk_pop(g_ctx);
     logLine(SN2_LOG_INFO, "script engine ready (duktape)");
@@ -977,6 +1097,20 @@ SN2_PLUGIN_ENTRY(api) {
         return 3;
     }
     if (api->hook_install != nullptr) {
+        void* crafting = api->resolve_symbol("UUWECrafterComponent::StartCrafting");
+        if (crafting != nullptr) {
+            void* original = nullptr;
+            if (api->hook_install("UUWECrafterComponent::StartCrafting", crafting,
+                                  reinterpret_cast<void*>(&detourStartCrafting),
+                                  &original) == 0) {
+                g_startCraftingTarget = crafting;
+                g_originalStartCrafting =
+                    reinterpret_cast<StartCraftingFn>(original);
+                logLine(SN2_LOG_INFO, "crafting hook installed");
+            } else {
+                logLine(SN2_LOG_WARN, "cannot hook StartCrafting");
+            }
+        }
         void* original = nullptr;
         if (api->hook_install("USN2AssetRegistry::GetAllCraftingRecipes",
                               reinterpret_cast<void*>(g_getAllRecipes),

@@ -38,6 +38,9 @@ sn2.setOutput('DA_CookedPneumoRecipe', 0, 2)          // 配方, 产出下标, �
 sn2.setRequirement('DA_CookedPneumoRecipe', 0, 3)     // 配方, 材料下标, 数量
 sn2.removeRecipe('DA_CookedSeaOliveRecipe')           // 从配方列表里移除（按名称过滤）
 sn2.addRecipe('DA_CookedPneumoRecipe', 'KubeJS_TestRecipe')  // 克隆现有配方
+
+sn2.onTick(fn)                    // 每帧回调（游戏线程）
+sn2.onCraftStart(fn(recipe))      // 开始合成时回调
 ```
 
 `removeRecipe` 和 `addRecipe` 都通过挂钩
