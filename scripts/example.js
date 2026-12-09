@@ -14,3 +14,9 @@ const countBefore = sn2.recipeCount();
 sn2.removeRecipe('DA_CookedSeaOliveRecipe');
 const countAfter = sn2.recipeCount();
 sn2.log('remove recipe: ' + countBefore + ' -> ' + countAfter);
+
+const addBefore = sn2.recipeCount();
+sn2.addRecipe('DA_CookedPneumoRecipe', 'KubeJS_TestRecipe');
+const addAfter = sn2.recipeCount();
+sn2.log('add recipe: ' + addBefore + ' -> ' + addAfter +
+        ' matches=' + sn2.recipes('KubeJS_TestRecipe').length);

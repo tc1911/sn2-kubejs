@@ -37,10 +37,17 @@ sn2.setTime('DA_GrapheneIngot_Processor_Recipe', 30)   // 秒
 sn2.setOutput('DA_CookedPneumoRecipe', 0, 2)          // 配方, 产出下标, 数量
 sn2.setRequirement('DA_CookedPneumoRecipe', 0, 3)     // 配方, 材料下标, 数量
 sn2.removeRecipe('DA_CookedSeaOliveRecipe')           // 从配方列表里移除（按名称过滤）
+sn2.addRecipe('DA_CookedPneumoRecipe', 'KubeJS_TestRecipe')  // 克隆现有配方
 ```
 
-`removeRecipe` 通过挂钩 `USN2AssetRegistry::GetAllCraftingRecipes`，在返回结果里
-过滤掉匹配项；本回合之后所有查询都不再看到该配方。新增配方（克隆资产）尚未实现。
+`removeRecipe` 和 `addRecipe` 都通过挂钩
+`USN2AssetRegistry::GetAllCraftingRecipes` 生效：移除是从返回数组里过滤，
+新增是把克隆对象追加进去。
+
+新增的克隆对象用 `StaticConstructObject_Internal` 在游戏里注册（`RF_MarkAsRootSet`
+防 GC），成员区从模板复制，输入/输出数组深拷贝，UObject 名字由第二个参数指定，
+因此可以用 `sn2.recipes('KubeJS_TestRecipe')` 找到它，再配合 `setOutput` /
+`setRequirement` / `setTime` 改成想要的配方。
 
 示例见 [`scripts/example.js`](scripts/example.js)。修改直接写进内存里的配方对象，
 合成菜单会立刻采用。

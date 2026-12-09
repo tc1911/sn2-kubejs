@@ -49,12 +49,19 @@ using GetPathNameFn = void (*)(const void* self, FString* out, const void* outer
 using FreeFn = void (*)(void* memory);
 // Member function returning FString: this in RCX, hidden buffer in RDX.
 using GetAssetNameFn = void (*)(const void* self, FString* out);
+using ConstructObjectFn = void* (*)(const void* params);
+using MallocFn = void* (*)(std::size_t size, std::uint32_t alignment);
+using FNameCtorFn = void (*)(void* out, const wchar_t* text);
 GetAllRecipesFn g_getAllRecipes = nullptr;
 void** g_engineSlot = nullptr;
 GetPathNameFn g_getPathName = nullptr;
 FreeFn g_free = nullptr;
 GetAssetNameFn g_getAssetName = nullptr;
 GetAllRecipesFn g_originalGetAllRecipes = nullptr;
+ConstructObjectFn g_constructObject = nullptr;
+MallocFn g_malloc = nullptr;
+FNameCtorFn g_fnameCtor = nullptr;
+std::vector<const void*> g_added_recipes;
 thread_local bool g_inGetAll = false;
 std::vector<std::string> g_removed_recipes;
 int32_t g_recipeCount = 0;
@@ -140,6 +147,26 @@ void detourGetAllRecipes(FArray* out) {
         }
     }
     out->num = kept;
+
+    if (!g_added_recipes.empty() && g_malloc != nullptr) {
+        const int32_t total = kept + static_cast<int32_t>(g_added_recipes.size());
+        auto** data = static_cast<void**>(g_malloc(
+            static_cast<std::size_t>(total) * sizeof(void*), 8));
+        if (data != nullptr) {
+            for (int32_t i = 0; i < kept; ++i) {
+                data[i] = items[i];
+            }
+            for (std::size_t i = 0; i < g_added_recipes.size(); ++i) {
+                data[kept + i] = const_cast<void*>(g_added_recipes[i]);
+            }
+            if (g_free != nullptr) {
+                g_free(out->data);
+            }
+            out->data = data;
+            out->num = total;
+            out->max = total;
+        }
+    }
 }
 
 std::string objectPath(const void* object) {
@@ -609,6 +636,98 @@ duk_ret_t jsSetRequirement(duk_context* ctx) {
     return 1;
 }
 
+const void* cloneRecipe(const void* template_recipe, const std::string& new_name) {
+    if (template_recipe == nullptr || g_constructObject == nullptr ||
+        g_malloc == nullptr) {
+        return nullptr;
+    }
+    const auto* bytes = static_cast<const unsigned char*>(template_recipe);
+    void* object_class = *reinterpret_cast<void* const*>(bytes + 0x10);
+    void* outer = *reinterpret_cast<void* const*>(bytes + 0x20);
+    if (object_class == nullptr) {
+        return nullptr;
+    }
+
+    alignas(16) unsigned char params[128] = {0};
+    *reinterpret_cast<void**>(params + 0x00) = object_class;  // Class
+    *reinterpret_cast<void**>(params + 0x08) = outer;         // Outer
+    if (g_fnameCtor != nullptr && !new_name.empty()) {
+        std::wstring wide(new_name.begin(), new_name.end());
+        g_fnameCtor(params + 0x10, wide.c_str());
+    } else {
+        *reinterpret_cast<void**>(params + 0x10) = nullptr;  // NAME_None
+    }
+    *reinterpret_cast<std::uint32_t*>(params + 0x18) =
+        0x88;  // RF_Transactional | RF_MarkAsRootSet
+    *reinterpret_cast<std::uint32_t*>(params + 0x1C) = 0;
+    *reinterpret_cast<void**>(params + 0x28) = nullptr;  // Template
+
+    const void* clone = g_constructObject(params);
+    if (clone == nullptr) {
+        return nullptr;
+    }
+
+    // Copy the recipe's own members; leave the UObject header alone.
+    std::memcpy(const_cast<unsigned char*>(static_cast<const unsigned char*>(clone)) +
+                    sn2kube::layout::UUWECraftingRecipe::Name,
+                bytes + sn2kube::layout::UUWECraftingRecipe::Name,
+                sn2kube::layout::UUWECraftingRecipe::Size -
+                    sn2kube::layout::UUWECraftingRecipe::Name);
+
+    auto deepCopyArray = [&](std::uint32_t offset, std::uint32_t stride) {
+        auto* field = const_cast<unsigned char*>(
+                          static_cast<const unsigned char*>(clone)) + offset;
+        FArray source{};
+        std::memcpy(&source, static_cast<const unsigned char*>(template_recipe) + offset,
+                    sizeof(source));
+        if (source.data == nullptr || source.num <= 0) {
+            std::memset(field, 0, sizeof(FArray));
+            return;
+        }
+        auto* data = static_cast<unsigned char*>(
+            g_malloc(static_cast<std::size_t>(source.num) * stride, 8));
+        if (data == nullptr) {
+            std::memset(field, 0, sizeof(FArray));
+            return;
+        }
+        std::memcpy(data, source.data, static_cast<std::size_t>(source.num) * stride);
+        FArray copy{data, source.num, source.num};
+        std::memcpy(field, &copy, sizeof(copy));
+    };
+    deepCopyArray(sn2kube::layout::UUWECraftingRecipe::Output,
+                  sn2kube::layout::FCraftingRecipeOutput::Size);
+    deepCopyArray(sn2kube::layout::UUWECraftingRecipe::Requirements,
+                  sn2kube::layout::FCraftingRecipeRequirement::Size);
+    return clone;
+}
+
+duk_ret_t jsAddRecipe(duk_context* ctx) {
+    if (duk_get_top(ctx) < 1) {
+        duk_push_false(ctx);
+        return 1;
+    }
+    const std::string filter = jsString(ctx, 0);
+    const std::string new_name =
+        duk_get_top(ctx) >= 2 ? jsString(ctx, 1) : ("KubeJS_" + filter);
+    const void* template_recipe = findRecipeByFilter(filter);
+    if (template_recipe == nullptr) {
+        logLine(SN2_LOG_WARN, "addRecipe: template not found: " + filter);
+        duk_push_false(ctx);
+        return 1;
+    }
+    const void* clone = cloneRecipe(template_recipe, new_name);
+    if (clone == nullptr) {
+        logLine(SN2_LOG_ERROR, "addRecipe: clone failed");
+        duk_push_false(ctx);
+        return 1;
+    }
+    g_added_recipes.push_back(clone);
+    logLine(SN2_LOG_INFO, "addRecipe: cloned " + filter + " path '" +
+                              objectPath(clone) + "'");
+    duk_push_boolean(ctx, true);
+    return 1;
+}
+
 duk_ret_t jsRemoveRecipe(duk_context* ctx) {
     if (duk_get_top(ctx) < 1) {
         duk_push_false(ctx);
@@ -708,6 +827,7 @@ void initScripts() {
     pushFunction(g_ctx, "setRequirement", &jsSetRequirement, 3);
     pushFunction(g_ctx, "setTime", &jsSetTime, 2);
     pushFunction(g_ctx, "removeRecipe", &jsRemoveRecipe, 1);
+    pushFunction(g_ctx, "addRecipe", &jsAddRecipe, 2);
     duk_put_prop_string(g_ctx, -2, "sn2");
     duk_pop(g_ctx);
     logLine(SN2_LOG_INFO, "script engine ready (duktape)");
@@ -847,6 +967,10 @@ SN2_PLUGIN_ENTRY(api) {
     g_free = reinterpret_cast<FreeFn>(api->resolve_symbol("FMemory::Free"));
     g_getAssetName = reinterpret_cast<GetAssetNameFn>(
         api->resolve_symbol("FSoftObjectPath::GetAssetName"));
+    g_constructObject = reinterpret_cast<ConstructObjectFn>(
+        api->resolve_symbol("StaticConstructObject_Internal"));
+    g_malloc = reinterpret_cast<MallocFn>(api->resolve_symbol("FMemory::Malloc"));
+    g_fnameCtor = reinterpret_cast<FNameCtorFn>(api->resolve_symbol("FName::FName"));
     g_engineSlot = reinterpret_cast<void**>(api->resolve_symbol("GEngine"));
     if (g_getAllRecipes == nullptr || g_getPathName == nullptr || g_free == nullptr) {
         logLine(SN2_LOG_ERROR, "kubejs: recipe symbols missing from the loader table");
