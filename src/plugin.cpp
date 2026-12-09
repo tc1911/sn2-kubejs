@@ -51,16 +51,15 @@ using FreeFn = void (*)(void* memory);
 using GetAssetNameFn = void (*)(const void* self, FString* out);
 using ConstructObjectFn = void* (*)(const void* params);
 using MallocFn = void* (*)(std::size_t size, std::uint32_t alignment);
+using GetNetModeFn = int (*)(void* world);
 using FNameCtorFn = void (*)(void* out, const wchar_t* text);
 
-// TScriptInterface is two pointers, passed by value in R8:R9 for a member
-// function; declaring it explicitly keeps the detour ABI-compatible.
-struct TScriptInterface {
-    void* object;
-    void* interface;
-};
-using StartCraftingFn = void (*)(void* self, void* recipe, TScriptInterface iface,
-                                 void* crafting_component, bool force);
+// A 16-byte struct is passed in two registers by MSVC but as a hidden pointer
+// by MinGW, so declare the two halves as plain pointers: that matches the
+// game's calling convention exactly.
+using StartCraftingFn = void (*)(void* self, void* recipe, void* iface_object,
+                                 void* iface_ptr, void* crafting_component,
+                                 bool force);
 GetAllRecipesFn g_getAllRecipes = nullptr;
 void** g_engineSlot = nullptr;
 GetPathNameFn g_getPathName = nullptr;
@@ -69,6 +68,7 @@ GetAssetNameFn g_getAssetName = nullptr;
 GetAllRecipesFn g_originalGetAllRecipes = nullptr;
 ConstructObjectFn g_constructObject = nullptr;
 MallocFn g_malloc = nullptr;
+GetNetModeFn g_getNetMode = nullptr;
 FNameCtorFn g_fnameCtor = nullptr;
 std::vector<const void*> g_added_recipes;
 StartCraftingFn g_originalStartCrafting = nullptr;
@@ -806,10 +806,11 @@ void fireCraftStart(const void* recipe) {
     callStashed(g_ctx, kCraftStash);
 }
 
-void detourStartCrafting(void* self, void* recipe, TScriptInterface iface,
-                         void* crafting_component, bool force) {
+void detourStartCrafting(void* self, void* recipe, void* iface_object,
+                         void* iface_ptr, void* crafting_component, bool force) {
     if (g_originalStartCrafting != nullptr) {
-        g_originalStartCrafting(self, recipe, iface, crafting_component, force);
+        g_originalStartCrafting(self, recipe, iface_object, iface_ptr,
+                                crafting_component, force);
     }
     try {
         fireCraftStart(recipe);
@@ -915,11 +916,18 @@ void runScripts() {
     logFormat(SN2_LOG_INFO, "scripts: ran %zu file(s)", files.size());
 }
 
-void worldTickProbe(void* /*world*/, int32_t /*tick_type*/, float /*delta*/,
+void worldTickProbe(void* world, int32_t /*tick_type*/, float /*delta*/,
                     void* /*user*/) {
-    static std::atomic<bool> done{false};
-    if (!done.exchange(true)) {
+    static std::atomic<int> ticks{0};
+    const int n = ticks.fetch_add(1, std::memory_order_relaxed) + 1;
+    // Only touch the asset registry while the game is in a standalone world
+    // (main menu). Doing it during a level load crashes on 0.2.0.2.
+    if (n >= 600 && !g_scripts_ran && world != nullptr && g_getNetMode != nullptr &&
+        g_getNetMode(world) == 0) {
         probeRecipes();
+    }
+    if (!g_scripts_ran) {
+        return;
     }
     if (g_scripts_ran && g_has_tick_callbacks && g_ctx != nullptr) {
         duk_set_top(g_ctx, 0);
@@ -1091,13 +1099,20 @@ SN2_PLUGIN_ENTRY(api) {
         api->resolve_symbol("StaticConstructObject_Internal"));
     g_malloc = reinterpret_cast<MallocFn>(api->resolve_symbol("FMemory::Malloc"));
     g_fnameCtor = reinterpret_cast<FNameCtorFn>(api->resolve_symbol("FName::FName"));
+    g_getNetMode = reinterpret_cast<GetNetModeFn>(
+        api->resolve_symbol("UWorld::InternalGetNetMode"));
     g_engineSlot = reinterpret_cast<void**>(api->resolve_symbol("GEngine"));
     if (g_getAllRecipes == nullptr || g_getPathName == nullptr || g_free == nullptr) {
         logLine(SN2_LOG_ERROR, "kubejs: recipe symbols missing from the loader table");
         return 3;
     }
     if (api->hook_install != nullptr) {
-        void* crafting = api->resolve_symbol("UUWECrafterComponent::StartCrafting");
+        // The craft-start hook is disabled until its calling convention is
+        // confirmed against the game; it crashed world load when enabled.
+        constexpr bool kEnableCraftHook = false;
+        void* crafting =
+            kEnableCraftHook ? api->resolve_symbol("UUWECrafterComponent::StartCrafting")
+                             : nullptr;
         if (crafting != nullptr) {
             void* original = nullptr;
             if (api->hook_install("UUWECrafterComponent::StartCrafting", crafting,
@@ -1111,8 +1126,10 @@ SN2_PLUGIN_ENTRY(api) {
                 logLine(SN2_LOG_WARN, "cannot hook StartCrafting");
             }
         }
+        // Recipe filtering hook is disabled while isolating a load-time crash.
+        constexpr bool kEnableRecipeHook = false;
         void* original = nullptr;
-        if (api->hook_install("USN2AssetRegistry::GetAllCraftingRecipes",
+        if (kEnableRecipeHook && api->hook_install("USN2AssetRegistry::GetAllCraftingRecipes",
                               reinterpret_cast<void*>(g_getAllRecipes),
                               reinterpret_cast<void*>(&detourGetAllRecipes),
                               &original) == 0) {

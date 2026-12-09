@@ -43,6 +43,11 @@ sn2.onTick(fn)                    // 每帧回调（游戏线程）
 sn2.onCraftStart(fn(recipe))      // 开始合成时回调
 ```
 
+> **当前状态（2026-12-10）**：在 0.2.0.2-142521 上，只要挂钩
+> `USN2AssetRegistry::GetAllCraftingRecipes`（即使纯转发、即使在主菜单延迟安装），
+> 进入多人世界都会崩溃。因此 `removeRecipe` / `addRecipe` / `onCraftStart` 暂时
+> 禁用；读取、`setOutput` / `setRequirement` / `setTime` 修改现有配方仍可用。
+
 `removeRecipe` 和 `addRecipe` 都通过挂钩
 `USN2AssetRegistry::GetAllCraftingRecipes` 生效：移除是从返回数组里过滤，
 新增是把克隆对象追加进去。
