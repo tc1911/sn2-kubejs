@@ -1,0 +1,8 @@
+/build*/
+/dist/
+*.o
+*.obj
+*.a
+*.lib
+*.dll
+*.exe

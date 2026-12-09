@@ -1,0 +1,11 @@
+{
+  "id": "kubejs",
+  "name": "SN2KubeJS",
+  "version": "0.1.0",
+  "abi": 1,
+  "compiler": "mingw-w64",
+  "crt": "ucrt",
+  "arch": "x64",
+  "entry": "SN2_PluginEntry",
+  "dll": "kubejs.dll"
+}
