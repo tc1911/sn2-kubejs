@@ -10,10 +10,14 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdarg>
+#include <cstdlib>
+#include <cstring>
 #include <cstdio>
 #include <cstdio>
 #include <string>
 #include <vector>
+
+#include "recipe_layout.h"
 
 namespace {
 
@@ -37,10 +41,14 @@ using GetAllRecipesFn = void (*)(FArray* out);
 // RCX, the hidden FString buffer goes in RDX, the outer object in R8.
 using GetPathNameFn = void (*)(const void* self, FString* out, const void* outer);
 using FreeFn = void (*)(void* memory);
+// Member function returning FString: this in RCX, hidden buffer in RDX.
+using GetAssetNameFn = void (*)(const void* self, FString* out);
 GetAllRecipesFn g_getAllRecipes = nullptr;
 void** g_engineSlot = nullptr;
 GetPathNameFn g_getPathName = nullptr;
 FreeFn g_free = nullptr;
+GetAssetNameFn g_getAssetName = nullptr;
+int32_t g_recipeCount = 0;
 std::atomic<bool> g_dumped{false};
 bool g_verbose = false;
 
@@ -165,6 +173,8 @@ void writeRecipeList(const std::vector<std::string>& paths) {
               paths.size());
 }
 
+void dumpRecipeDetails(int limit);
+
 void probeRecipes() {
     if (g_engineSlot != nullptr && *g_engineSlot != nullptr) {
         const std::string engine_path = objectPath(*g_engineSlot);
@@ -194,6 +204,7 @@ void probeRecipes() {
         g_free(recipes.data);
     }
     writeRecipeList(gatherRecipes());
+    dumpRecipeDetails(5);
     logLine(SN2_LOG_INFO, "probe: done");
 }
 
@@ -207,6 +218,126 @@ void worldTickProbe(void* /*world*/, int32_t /*tick_type*/, float /*delta*/,
 
 void commandProbe(int, const char* const*, void*) {
     probeRecipes();
+}
+
+std::string readFStringRaw(const void* base, std::uint32_t offset) {
+    const auto* bytes = static_cast<const unsigned char*>(base) + offset;
+    FString text{};
+    std::memcpy(&text, bytes, sizeof(text));
+    std::string value = fstringToUtf8(text);
+    return value;
+}
+
+std::string softObjectName(const void* soft_ptr) {
+    if (soft_ptr == nullptr || g_getAssetName == nullptr) {
+        return {};
+    }
+    FString text{};
+    g_getAssetName(soft_ptr, &text);
+    std::string name = fstringToUtf8(text);
+    if (text.data != nullptr && g_free != nullptr) {
+        g_free(text.data);
+    }
+    return name;
+}
+
+struct RecipeSummary {
+    std::string name;
+    double crafting_time = 0.0;
+    std::vector<std::pair<std::string, int>> outputs;
+    std::vector<std::pair<std::string, int>> requirements;
+};
+
+bool readRecipe(const void* recipe, RecipeSummary* out) {
+    if (recipe == nullptr || !readablePointer(recipe)) {
+        return false;
+    }
+    const std::string path = objectPath(recipe);
+    const std::size_t dot = path.rfind('.');
+    out->name = dot == std::string::npos ? path : path.substr(dot + 1);
+    const auto* bytes = static_cast<const unsigned char*>(recipe);
+    float seconds = 0.0f;
+    std::memcpy(&seconds, bytes + sn2kube::layout::UUWECraftingRecipe::CraftingTime,
+                sizeof(seconds));
+    out->crafting_time = seconds;
+
+    auto readArray = [](const void* base, std::uint32_t offset, std::uint32_t stride,
+                        int32_t max_entries,
+                        std::vector<std::pair<std::string, int>>* items) {
+        const auto* field = static_cast<const unsigned char*>(base) + offset;
+        FArray array{};
+        std::memcpy(&array, field, sizeof(array));
+        if (array.data == nullptr || array.num < 0 || array.num > max_entries ||
+            !readablePointer(array.data)) {
+            return;
+        }
+        for (int32_t i = 0; i < array.num; ++i) {
+            const auto* element = static_cast<const unsigned char*>(array.data) +
+                                  static_cast<std::size_t>(i) * stride;
+            if (!readablePointer(element)) {
+                break;
+            }
+            std::string item = softObjectName(element);
+            int count = 0;
+            std::memcpy(&count, element + 0x28, sizeof(count));
+            if (count <= 0) {
+                // Requirement count lives after FSoftObjectPath (0x28 is
+                // NumItems for both structs; keep the guard cheap).
+                count = 0;
+            }
+            items->emplace_back(item, count);
+        }
+    };
+    readArray(recipe, sn2kube::layout::UUWECraftingRecipe::Output,
+              sn2kube::layout::FCraftingRecipeOutput::Size, 256, &out->outputs);
+    readArray(recipe, sn2kube::layout::UUWECraftingRecipe::Requirements,
+              sn2kube::layout::FCraftingRecipeRequirement::Size, 256, &out->requirements);
+    return true;
+}
+
+void dumpRecipeDetails(int limit) {
+    if (g_getAllRecipes == nullptr) {
+        return;
+    }
+    FArray recipes{};
+    g_getAllRecipes(&recipes);
+    if (recipes.data == nullptr || recipes.num < 0 || recipes.num > 1000000 ||
+        !readablePointer(recipes.data)) {
+        logLine(SN2_LOG_ERROR, "recipes: registry returned a suspicious array");
+        return;
+    }
+    g_recipeCount = recipes.num;
+    auto** items = static_cast<void**>(recipes.data);
+    const int shown = limit <= 0 ? recipes.num : std::min(recipes.num, limit);
+    for (int i = 0; i < shown; ++i) {
+        RecipeSummary summary;
+        if (!readRecipe(items[i], &summary)) {
+            continue;
+        }
+        std::string text = summary.name + " ->";
+        for (const auto& [item, count] : summary.outputs) {
+            text += " " + item + " x" + std::to_string(count);
+        }
+        text += " <-";
+        for (const auto& [item, count] : summary.requirements) {
+            text += " " + item + " x" + std::to_string(count);
+        }
+        char time_buf[64];
+        std::snprintf(time_buf, sizeof(time_buf), " (%.2fs)", summary.crafting_time);
+        text += time_buf;
+        logLine(SN2_LOG_INFO, "recipe " + text);
+    }
+    if (g_free != nullptr) {
+        g_free(recipes.data);
+    }
+}
+
+void commandRecipeDetails(int argc, const char* const* argv, void*) {
+    int limit = 10;
+    if (argc > 1 && argv[1] != nullptr) {
+        limit = std::atoi(argv[1]);
+    }
+    dumpRecipeDetails(limit);
 }
 
 void commandRecipes(int argc, const char* const* argv, void*) {
@@ -274,6 +405,8 @@ SN2_PLUGIN_ENTRY(api) {
     g_getPathName = reinterpret_cast<GetPathNameFn>(
         api->resolve_symbol("UObject::GetPathName"));
     g_free = reinterpret_cast<FreeFn>(api->resolve_symbol("FMemory::Free"));
+    g_getAssetName = reinterpret_cast<GetAssetNameFn>(
+        api->resolve_symbol("FSoftObjectPath::GetAssetName"));
     g_engineSlot = reinterpret_cast<void**>(api->resolve_symbol("GEngine"));
     if (g_getAllRecipes == nullptr || g_getPathName == nullptr || g_free == nullptr) {
         logLine(SN2_LOG_ERROR, "kubejs: recipe symbols missing from the loader table");
@@ -292,6 +425,8 @@ SN2_PLUGIN_ENTRY(api) {
 
     api->register_command("recipe-probe", "probe the recipe registry", &commandProbe,
                           nullptr);
+    api->register_command("recipe-detail", "print recipe items (optional count)",
+                          &commandRecipeDetails, nullptr);
     api->register_command("recipes", "list crafting recipes (optional filter)",
                           &commandRecipes, nullptr);
     api->register_command("recipe-count", "print the crafting recipe count",

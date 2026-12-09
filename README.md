@@ -3,14 +3,15 @@
 给《深海迷航 2》做配方扩展的脚本层（SN2Loader 插件）。目标是对齐 Minecraft
 KubeJS 的用法：用户/整合包作者写脚本，改现有配方、加新配方。
 
-当前处于 **P0（配方探测）**：能枚举游戏里的全部合成配方，为下一步的读写 API
-摸清数据结构。
+当前处于 **P1（只读）阶段**：能枚举并读出每条配方的名称、产出、材料、耗时，
+结构体偏移由 PDB 自动生成（`src/recipe_layout.h`）。
 
 ## 现状
 
 - `recipes [过滤词]`：列出配方（默认显示前 40 条）。
 - `recipe-count`：只打印数量。
 - `recipe-probe`：重跑一次带日志的探测，并在插件目录写 `recipes.txt`。
+- `recipe-detail [n]`：打印前 n 条配方的产出/材料/耗时。
 - 启动后第一次 `UWorld::Tick` 会自动探测一次，结果写入
   `mods/kubejs/recipes.txt`（当前构建约 265 条）。
 
@@ -19,6 +20,23 @@ KubeJS 的用法：用户/整合包作者写脚本，改现有配方、加新配
 ```
 recipe-count
 recipes Axum
+```
+
+## 配方结构（自动生成）
+
+`src/recipe_layout.h` 由 `Subnautica2_Loader/tools/pdb_layout.py` 从游戏 PDB 生成：
+
+| 结构 | 字段 |
+|---|---|
+| `UUWECraftingRecipe` (320B) | `Name` FText@0x70、`Output` TArray@0xD0、`Requirements` TArray@0xE0、`CraftingTime` float@0x108、`Category`@0x110 |
+| `FCraftingRecipeOutput` (88B) | `ItemType` TSoftObjectPtr@0x0、`NumItems` int32@0x28 |
+| `FCraftingRecipeRequirement` (48B) | `ItemType`@0x0、`NumItems`@0x28 |
+
+读取示例：
+
+```
+recipe DA_GrapheneIngot_Processor_Recipe -> .../DA_GrapheneIngot_ItemType x1
+       <- .../DA_TarGraphene_ItemType x2 .../DA_Lithium_ItemType x2 .../DA_Lead_ItemType x2 (120.00s)
 ```
 
 ## 已确认的游戏接口
