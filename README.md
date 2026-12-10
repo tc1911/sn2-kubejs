@@ -39,6 +39,22 @@ sn2.setRequirement('DA_CookedPneumoRecipe', 0, 3)     // 配方, 材料下标, �
 sn2.removeRecipe('DA_CookedSeaOliveRecipe')           // 从配方列表里移除（按名称过滤）
 sn2.addRecipe('DA_CookedPneumoRecipe', 'KubeJS_TestRecipe')  // 克隆现有配方
 
+// 从零定义配方：未写的字段沿用 template
+sn2.addRecipe({
+  name: 'KubeJS_PneumoStew',
+  displayName: 'KubeJS 炖肺鱼',
+  template: 'DA_CookedPneumoRecipe',
+  time: 5,
+  outputs: [{ item: 'DA_CookedPneumo_ItemType', count: 2 }],
+  requirements: [['DA_TarGraphene_ItemType', 2]]
+})
+
+sn2.getRecipe('Graphene')          // 单个配方对象（找不到返回 null）
+sn2.itemNames()                    // 所有被配方引用的物品名
+sn2.setName('DA_CookedPneumoRecipe', '熟肺鱼')
+sn2.addOutput('KubeJS_PneumoStew', 'DA_TarGraphene_ItemType', 1)
+sn2.addRequirement('KubeJS_PneumoStew', 'DA_TarGraphene_ItemType', 3)
+
 sn2.onTick(fn)                    // 每帧回调（游戏线程）
 sn2.onCraftStart(fn(recipe))      // 开始合成时回调
 ```
@@ -51,9 +67,10 @@ sn2.onCraftStart(fn(recipe))      // 开始合成时回调
 新增是把克隆对象追加进去。
 
 新增的克隆对象用 `StaticConstructObject_Internal` 在游戏里注册（`RF_MarkAsRootSet`
-防 GC），成员区从模板复制，输入/输出数组深拷贝，UObject 名字由第二个参数指定，
-因此可以用 `sn2.recipes('KubeJS_TestRecipe')` 找到它，再配合 `setOutput` /
-`setRequirement` / `setTime` 改成想要的配方。
+防 GC），成员区从模板复制，输入/输出数组深拷贝，UObject 名字由 `name` 指定，
+显示名用 `FText::FromString` 写入。`outputs`/`requirements` 里的 `item` 既可以是
+完整资产名（`DA_TarGraphene_ItemType`），也可以是唯一子串（`TarGraphene`）；物品
+模板从现有配方引用的资产里查找。
 
 示例见 [`scripts/example.js`](scripts/example.js)。修改直接写进内存里的配方对象，
 合成菜单会立刻采用。

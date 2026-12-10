@@ -54,6 +54,10 @@ using MallocFn = void* (*)(std::size_t size, std::uint32_t alignment);
 using GetNetModeFn = int (*)(void* world);
 using FNameCtorFn = void (*)(void* out, const wchar_t* text);
 
+// FText is 16 bytes, returned through a hidden sret pointer (RCX) by both
+// MSVC and MinGW; the source text follows in RDX.
+using FTextFromStringFn = void (*)(void* out, const wchar_t* text);
+
 // A 16-byte struct is passed in two registers by MSVC but as a hidden pointer
 // by MinGW, so declare the two halves as plain pointers: that matches the
 // game's calling convention exactly.
@@ -70,6 +74,7 @@ ConstructObjectFn g_constructObject = nullptr;
 MallocFn g_malloc = nullptr;
 GetNetModeFn g_getNetMode = nullptr;
 FNameCtorFn g_fnameCtor = nullptr;
+FTextFromStringFn g_ftextFromString = nullptr;
 std::vector<const void*> g_added_recipes;
 StartCraftingFn g_originalStartCrafting = nullptr;
 void* g_startCraftingTarget = nullptr;
@@ -143,25 +148,28 @@ FArray* detourGetAllRecipes(FArray* out) {
     g_originalGetAllRecipes(out);
     g_inGetAll = false;
 
-    if (g_removed_recipes.empty() || out->data == nullptr || out->num <= 0) {
+    if (out->data == nullptr || out->num <= 0) {
         return out;
     }
     auto** items = static_cast<void**>(out->data);
-    int32_t kept = 0;
-    for (int32_t i = 0; i < out->num; ++i) {
-        const std::string path = objectPath(items[i]);
-        bool removed = false;
-        for (const std::string& filter : g_removed_recipes) {
-            if (path.find(filter) != std::string::npos) {
-                removed = true;
-                break;
+    int32_t kept = out->num;
+    if (!g_removed_recipes.empty()) {
+        kept = 0;
+        for (int32_t i = 0; i < out->num; ++i) {
+            const std::string path = objectPath(items[i]);
+            bool removed = false;
+            for (const std::string& filter : g_removed_recipes) {
+                if (path.find(filter) != std::string::npos) {
+                    removed = true;
+                    break;
+                }
+            }
+            if (!removed) {
+                items[kept++] = items[i];
             }
         }
-        if (!removed) {
-            items[kept++] = items[i];
-        }
+        out->num = kept;
     }
-    out->num = kept;
 
     if (!g_added_recipes.empty() && g_malloc != nullptr) {
         const int32_t total = kept + static_cast<int32_t>(g_added_recipes.size());
@@ -710,19 +718,271 @@ const void* cloneRecipe(const void* template_recipe, const std::string& new_name
     return clone;
 }
 
+std::wstring utf8ToWide(const std::string& text) {
+    if (text.empty()) {
+        return {};
+    }
+    const int size = MultiByteToWideChar(CP_UTF8, 0, text.data(),
+                                         static_cast<int>(text.size()), nullptr, 0);
+    if (size <= 0) {
+        return {};
+    }
+    std::wstring out(static_cast<std::size_t>(size), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
+                        out.data(), size);
+    return out;
+}
+
+bool setRecipeName(const void* recipe, const std::string& text) {
+    if (recipe == nullptr || g_ftextFromString == nullptr) {
+        return false;
+    }
+    const std::wstring wide = utf8ToWide(text);
+    alignas(8) unsigned char value[16] = {0};
+    g_ftextFromString(value, wide.c_str());
+    std::memcpy(const_cast<unsigned char*>(
+                    static_cast<const unsigned char*>(recipe)) +
+                    sn2kube::layout::UUWECraftingRecipe::Name,
+                value, sizeof(value));
+    return true;
+}
+
+bool recipeWasAdded(const void* recipe) {
+    return std::find(g_added_recipes.begin(), g_added_recipes.end(), recipe) !=
+           g_added_recipes.end();
+}
+
+struct ItemTemplate {
+    std::vector<unsigned char> bytes;
+    std::uint32_t stride = 0;
+};
+
+// Uses the item assets already referenced by recipes: every craftable item
+// shows up in at least one output or requirement.
+bool findItemTemplate(const std::string& item, bool requirement, ItemTemplate* out) {
+    if (item.empty() || out == nullptr) {
+        return false;
+    }
+    std::vector<const void*> recipes;
+    if (collectRecipes(&recipes) < 0) {
+        return false;
+    }
+    const std::uint32_t offset =
+        requirement ? sn2kube::layout::UUWECraftingRecipe::Requirements
+                    : sn2kube::layout::UUWECraftingRecipe::Output;
+    const std::uint32_t stride =
+        requirement ? sn2kube::layout::FCraftingRecipeRequirement::Size
+                    : sn2kube::layout::FCraftingRecipeOutput::Size;
+    const unsigned char* exact = nullptr;
+    const unsigned char* partial = nullptr;
+    for (const void* recipe : recipes) {
+        FArray array{};
+        std::memcpy(&array, static_cast<const unsigned char*>(recipe) + offset,
+                    sizeof(array));
+        if (array.data == nullptr || array.num <= 0 || array.num > 256 ||
+            !readablePointer(array.data)) {
+            continue;
+        }
+        for (int32_t i = 0; i < array.num; ++i) {
+            const auto* element = static_cast<const unsigned char*>(array.data) +
+                                  static_cast<std::size_t>(i) * stride;
+            const std::string name = softObjectName(element);
+            if (name == item) {
+                exact = element;
+                break;
+            }
+            if (partial == nullptr && name.find(item) != std::string::npos) {
+                partial = element;
+            }
+        }
+        if (exact != nullptr) {
+            break;
+        }
+    }
+    const unsigned char* found = exact != nullptr ? exact : partial;
+    if (found == nullptr) {
+        return false;
+    }
+    out->bytes.assign(found, found + stride);
+    out->stride = stride;
+    return true;
+}
+
+bool writeRecipeItems(const void* recipe, std::uint32_t offset, bool requirement,
+                      const std::vector<std::pair<std::string, int>>& items) {
+    if (recipe == nullptr) {
+        return false;
+    }
+    const std::uint32_t stride =
+        requirement ? sn2kube::layout::FCraftingRecipeRequirement::Size
+                    : sn2kube::layout::FCraftingRecipeOutput::Size;
+    unsigned char* data = nullptr;
+    if (!items.empty()) {
+        data = static_cast<unsigned char*>(g_malloc(items.size() * stride, 8));
+        if (data == nullptr) {
+            return false;
+        }
+        std::size_t at = 0;
+        for (const auto& [item, count] : items) {
+            ItemTemplate element;
+            if (!findItemTemplate(item, requirement, &element) ||
+                element.bytes.size() < stride) {
+                logLine(SN2_LOG_WARN, "unknown item: " + item);
+                g_free(data);
+                return false;
+            }
+            std::memcpy(data + at, element.bytes.data(), stride);
+            std::memcpy(data + at + 0x28, &count, sizeof(count));
+            at += stride;
+        }
+    }
+    auto* field = const_cast<unsigned char*>(
+                      static_cast<const unsigned char*>(recipe)) + offset;
+    FArray old{};
+    std::memcpy(&old, field, sizeof(old));
+    if (old.data != nullptr && g_free != nullptr && recipeWasAdded(recipe)) {
+        // Only arrays this plugin allocated may be released; the game's asset
+        // arrays stay alive for the lifetime of the object.
+        g_free(old.data);
+    }
+    FArray fresh{data, static_cast<int32_t>(items.size()),
+                 static_cast<int32_t>(items.size())};
+    std::memcpy(field, &fresh, sizeof(fresh));
+    return true;
+}
+
+bool appendRecipeItem(const void* recipe, std::uint32_t offset, bool requirement,
+                      const std::string& item, int count) {
+    if (recipe == nullptr || count <= 0) {
+        return false;
+    }
+    ItemTemplate element;
+    if (!findItemTemplate(item, requirement, &element)) {
+        logLine(SN2_LOG_WARN, "append: item not found: " + item);
+        return false;
+    }
+    auto* field = const_cast<unsigned char*>(
+                      static_cast<const unsigned char*>(recipe)) + offset;
+    FArray old{};
+    std::memcpy(&old, field, sizeof(old));
+    const int32_t total = old.num + 1;
+    auto* data = static_cast<unsigned char*>(
+        g_malloc(static_cast<std::size_t>(total) * element.stride, 8));
+    if (data == nullptr) {
+        return false;
+    }
+    if (old.data != nullptr && old.num > 0) {
+        std::memcpy(data, old.data,
+                    static_cast<std::size_t>(old.num) * element.stride);
+    }
+    std::memcpy(data + static_cast<std::size_t>(old.num) * element.stride,
+                element.bytes.data(), element.stride);
+    std::memcpy(data + static_cast<std::size_t>(old.num) * element.stride + 0x28,
+                &count, sizeof(count));
+    if (old.data != nullptr && g_free != nullptr && recipeWasAdded(recipe)) {
+        g_free(old.data);
+    }
+    FArray fresh{data, total, total};
+    std::memcpy(field, &fresh, sizeof(fresh));
+    return true;
+}
+
+bool jsReadItems(duk_context* ctx, duk_idx_t index,
+                 std::vector<std::pair<std::string, int>>* out) {
+    if (!duk_is_array(ctx, index)) {
+        return false;
+    }
+    const duk_size_t count = duk_get_length(ctx, index);
+    for (duk_uarridx_t i = 0; i < count; ++i) {
+        duk_get_prop_index(ctx, index, i);
+        std::string item;
+        int amount = 1;
+        if (duk_is_object(ctx, -1) && !duk_is_array(ctx, -1)) {
+            duk_get_prop_string(ctx, -1, "item");
+            item = jsString(ctx, -1);
+            duk_pop(ctx);
+            duk_get_prop_string(ctx, -1, "count");
+            if (duk_is_number(ctx, -1)) {
+                amount = duk_get_int(ctx, -1);
+            }
+            duk_pop(ctx);
+        } else if (duk_is_array(ctx, -1)) {
+            duk_get_prop_index(ctx, -1, 0);
+            item = jsString(ctx, -1);
+            duk_pop(ctx);
+            duk_get_prop_index(ctx, -1, 1);
+            if (duk_is_number(ctx, -1)) {
+                amount = duk_get_int(ctx, -1);
+            }
+            duk_pop(ctx);
+        } else {
+            item = jsString(ctx, -1);
+        }
+        duk_pop(ctx);
+        if (!item.empty()) {
+            out->emplace_back(item, amount > 0 ? amount : 1);
+        }
+    }
+    return true;
+}
+
 duk_ret_t jsAddRecipe(duk_context* ctx) {
     if (duk_get_top(ctx) < 1) {
         duk_push_false(ctx);
         return 1;
     }
-    const std::string filter = jsString(ctx, 0);
-    const std::string new_name =
-        duk_get_top(ctx) >= 2 ? jsString(ctx, 1) : ("KubeJS_" + filter);
-    const void* template_recipe = findRecipeByFilter(filter);
+
+    std::string template_filter;
+    std::string new_name;
+    std::string display_name;
+    bool has_time = false;
+    double craft_time = 0.0;
+    std::vector<std::pair<std::string, int>> outputs;
+    std::vector<std::pair<std::string, int>> requirements;
+    const bool spec_mode = duk_is_object(ctx, 0) && !duk_is_array(ctx, 0) &&
+                           !duk_is_function(ctx, 0);
+
+    if (spec_mode) {
+        duk_get_prop_string(ctx, 0, "template");
+        template_filter = duk_is_undefined(ctx, -1) ? "" : jsString(ctx, -1);
+        duk_pop(ctx);
+        duk_get_prop_string(ctx, 0, "name");
+        new_name = duk_is_undefined(ctx, -1) ? "" : jsString(ctx, -1);
+        duk_pop(ctx);
+        duk_get_prop_string(ctx, 0, "displayName");
+        display_name = duk_is_undefined(ctx, -1) ? "" : jsString(ctx, -1);
+        duk_pop(ctx);
+        duk_get_prop_string(ctx, 0, "time");
+        has_time = duk_is_number(ctx, -1);
+        if (has_time) {
+            craft_time = duk_get_number(ctx, -1);
+        }
+        duk_pop(ctx);
+        duk_get_prop_string(ctx, 0, "outputs");
+        jsReadItems(ctx, -1, &outputs);
+        duk_pop(ctx);
+        duk_get_prop_string(ctx, 0, "requirements");
+        jsReadItems(ctx, -1, &requirements);
+        duk_pop(ctx);
+    } else {
+        template_filter = jsString(ctx, 0);
+        if (duk_get_top(ctx) >= 2) {
+            new_name = jsString(ctx, 1);
+        }
+    }
+
+    const void* template_recipe = findRecipeByFilter(template_filter);
     if (template_recipe == nullptr) {
-        logLine(SN2_LOG_WARN, "addRecipe: template not found: " + filter);
+        logLine(SN2_LOG_WARN,
+                "addRecipe: template not found: " +
+                    (template_filter.empty() ? std::string("<first>")
+                                            : template_filter));
         duk_push_false(ctx);
         return 1;
+    }
+    if (new_name.empty()) {
+        new_name = "KubeJS_" + (template_filter.empty() ? std::string("Recipe")
+                                                        : template_filter);
     }
     const void* clone = cloneRecipe(template_recipe, new_name);
     if (clone == nullptr) {
@@ -731,9 +991,102 @@ duk_ret_t jsAddRecipe(duk_context* ctx) {
         return 1;
     }
     g_added_recipes.push_back(clone);
-    logLine(SN2_LOG_INFO, "addRecipe: cloned " + filter + " path '" +
+
+    if (!setRecipeName(clone, display_name.empty() ? new_name : display_name)) {
+        logLine(SN2_LOG_WARN, "addRecipe: display name not set");
+    }
+    if (has_time) {
+        writeField<float>(clone, sn2kube::layout::UUWECraftingRecipe::CraftingTime,
+                          static_cast<float>(craft_time));
+    }
+    if (!outputs.empty()) {
+        writeRecipeItems(clone, sn2kube::layout::UUWECraftingRecipe::Output, false,
+                         outputs);
+    }
+    if (!requirements.empty()) {
+        writeRecipeItems(clone, sn2kube::layout::UUWECraftingRecipe::Requirements,
+                         true, requirements);
+    }
+    logLine(SN2_LOG_INFO, "addRecipe: cloned " + template_filter + " path '" +
                               objectPath(clone) + "'");
     duk_push_boolean(ctx, true);
+    return 1;
+}
+
+duk_ret_t jsGetRecipe(duk_context* ctx) {
+    if (duk_get_top(ctx) < 1) {
+        duk_push_null(ctx);
+        return 1;
+    }
+    const void* recipe = findRecipeByFilter(jsString(ctx, 0));
+    RecipeSummary summary;
+    if (recipe == nullptr || !readRecipe(recipe, &summary)) {
+        duk_push_null(ctx);
+        return 1;
+    }
+    pushRecipeObject(ctx, summary);
+    return 1;
+}
+
+duk_ret_t jsItemNames(duk_context* ctx) {
+    std::vector<const void*> recipes;
+    std::vector<std::string> names;
+    if (collectRecipes(&recipes) >= 0) {
+        for (const void* recipe : recipes) {
+            RecipeSummary summary;
+            if (!readRecipe(recipe, &summary)) {
+                continue;
+            }
+            for (const auto& entry : summary.outputs) {
+                names.push_back(entry.first);
+            }
+            for (const auto& entry : summary.requirements) {
+                names.push_back(entry.first);
+            }
+        }
+    }
+    std::sort(names.begin(), names.end());
+    names.erase(std::remove(names.begin(), names.end(), std::string()), names.end());
+    names.erase(std::unique(names.begin(), names.end()), names.end());
+    duk_push_array(ctx);
+    for (duk_uarridx_t i = 0; i < names.size(); ++i) {
+        duk_push_string(ctx, names[i].c_str());
+        duk_put_prop_index(ctx, -2, i);
+    }
+    return 1;
+}
+
+duk_ret_t jsSetName(duk_context* ctx) {
+    if (duk_get_top(ctx) < 2) {
+        duk_push_false(ctx);
+        return 1;
+    }
+    const void* recipe = findRecipeByFilter(jsString(ctx, 0));
+    duk_push_boolean(ctx, setRecipeName(recipe, jsString(ctx, 1)));
+    return 1;
+}
+
+duk_ret_t jsAddOutput(duk_context* ctx) {
+    if (duk_get_top(ctx) < 3) {
+        duk_push_false(ctx);
+        return 1;
+    }
+    const void* recipe = findRecipeByFilter(jsString(ctx, 0));
+    duk_push_boolean(ctx, appendRecipeItem(
+                              recipe, sn2kube::layout::UUWECraftingRecipe::Output,
+                              false, jsString(ctx, 1), duk_get_int(ctx, 2)));
+    return 1;
+}
+
+duk_ret_t jsAddRequirement(duk_context* ctx) {
+    if (duk_get_top(ctx) < 3) {
+        duk_push_false(ctx);
+        return 1;
+    }
+    const void* recipe = findRecipeByFilter(jsString(ctx, 0));
+    duk_push_boolean(ctx, appendRecipeItem(
+                              recipe, sn2kube::layout::UUWECraftingRecipe::Requirements,
+                              true, jsString(ctx, 1), duk_get_int(ctx, 2)));
     return 1;
 }
 
@@ -972,6 +1325,11 @@ void initScripts() {
     pushFunction(g_ctx, "setTime", &jsSetTime, 2);
     pushFunction(g_ctx, "removeRecipe", &jsRemoveRecipe, 1);
     pushFunction(g_ctx, "addRecipe", &jsAddRecipe, 2);
+    pushFunction(g_ctx, "getRecipe", &jsGetRecipe, 1);
+    pushFunction(g_ctx, "itemNames", &jsItemNames, 0);
+    pushFunction(g_ctx, "setName", &jsSetName, 2);
+    pushFunction(g_ctx, "addOutput", &jsAddOutput, 3);
+    pushFunction(g_ctx, "addRequirement", &jsAddRequirement, 3);
     pushFunction(g_ctx, "onTick", &jsOnTick, 1);
     pushFunction(g_ctx, "onCraftStart", &jsOnCraftStart, 1);
     duk_put_prop_string(g_ctx, -2, "sn2");
@@ -1117,6 +1475,8 @@ SN2_PLUGIN_ENTRY(api) {
         api->resolve_symbol("StaticConstructObject_Internal"));
     g_malloc = reinterpret_cast<MallocFn>(api->resolve_symbol("FMemory::Malloc"));
     g_fnameCtor = reinterpret_cast<FNameCtorFn>(api->resolve_symbol("FName::FName"));
+    g_ftextFromString = reinterpret_cast<FTextFromStringFn>(
+        api->resolve_symbol("FText::FromString"));
     g_getNetMode = reinterpret_cast<GetNetModeFn>(
         api->resolve_symbol("UWorld::InternalGetNetMode"));
     g_engineSlot = reinterpret_cast<void**>(api->resolve_symbol("GEngine"));
@@ -1125,8 +1485,6 @@ SN2_PLUGIN_ENTRY(api) {
         return 3;
     }
     if (api->hook_install != nullptr) {
-        // The craft-start hook is disabled until its calling convention is
-        // confirmed against the game; it crashed world load when enabled.
         constexpr bool kEnableCraftHook = true;
         void* crafting =
             kEnableCraftHook ? api->resolve_symbol("UUWECrafterComponent::StartCrafting")
@@ -1144,7 +1502,8 @@ SN2_PLUGIN_ENTRY(api) {
                 logLine(SN2_LOG_WARN, "cannot hook StartCrafting");
             }
         }
-        // Recipe filtering hook is disabled while isolating a load-time crash.
+        // The registry hook is installed from the first world tick instead of
+        // here, so it never runs during the initial asset scan.
         constexpr bool kEnableRecipeHook = false;
         void* original = nullptr;
         if (kEnableRecipeHook && api->hook_install("USN2AssetRegistry::GetAllCraftingRecipes",
