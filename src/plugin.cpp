@@ -972,6 +972,33 @@ bool jsReadItems(duk_context* ctx, duk_idx_t index,
     return true;
 }
 
+duk_ret_t jsSetRecipeItems(duk_context* ctx, bool requirement) {
+    if (duk_get_top(ctx) < 2) {
+        duk_push_false(ctx);
+        return 1;
+    }
+    const std::string filter = jsString(ctx, 0);
+    std::vector<std::pair<std::string, int>> items;
+    if (!jsReadItems(ctx, 1, &items)) {
+        duk_push_false(ctx);
+        return 1;
+    }
+    const void* recipe = findRecipeByFilter(filter);
+    if (recipe == nullptr) {
+        duk_push_false(ctx);
+        return 1;
+    }
+    const std::uint32_t offset = requirement
+                                     ? sn2kube::layout::UUWECraftingRecipe::Requirements
+                                     : sn2kube::layout::UUWECraftingRecipe::Output;
+    duk_push_boolean(ctx, writeRecipeItems(recipe, offset, requirement, items));
+    return 1;
+}
+
+duk_ret_t jsSetOutputs(duk_context* ctx) { return jsSetRecipeItems(ctx, false); }
+
+duk_ret_t jsSetRequirements(duk_context* ctx) { return jsSetRecipeItems(ctx, true); }
+
 duk_ret_t jsAddRecipe(duk_context* ctx) {
     if (duk_get_top(ctx) < 1) {
         duk_push_false(ctx);
@@ -1405,6 +1432,8 @@ void initScripts() {
     pushFunction(g_ctx, "recipes", &jsRecipes, 1);
     pushFunction(g_ctx, "setOutput", &jsSetOutput, 3);
     pushFunction(g_ctx, "setRequirement", &jsSetRequirement, 3);
+    pushFunction(g_ctx, "setOutputs", &jsSetOutputs, 2);
+    pushFunction(g_ctx, "setRequirements", &jsSetRequirements, 2);
     pushFunction(g_ctx, "setTime", &jsSetTime, 2);
     pushFunction(g_ctx, "removeRecipe", &jsRemoveRecipe, 1);
     pushFunction(g_ctx, "addRecipe", &jsAddRecipe, 2);
