@@ -7,6 +7,9 @@ for (var i = 0; i < items.length; i++) {
   if (item.indexOf('/ItemType/Resource/') < 0) {
     continue;
   }
+  if (item.indexOf('KeyItem') >= 0) {
+    continue;  // 任务钥匙类物品不算材料
+  }
   if (item.indexOf('AxumBioprintCulture') >= 0) {
     continue;  // 不要把自己算成材料
   }
@@ -22,3 +25,5 @@ sn2.addRecipe({
   outputs: [{ item: 'DA_AxumBioprintCulture_ItemType', count: 1 }],
   requirements: requirements
 });
+
+sn2.log('ancient recipe: ' + JSON.stringify(sn2.getRecipe('KubeJS_AncientBacteria')));

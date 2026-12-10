@@ -780,59 +780,78 @@ bool recipeWasAdded(const void* recipe) {
            g_added_recipes.end();
 }
 
-struct ItemTemplate {
-    std::vector<unsigned char> bytes;
+struct ItemElement {
+    unsigned char bytes[128] = {0};
     std::uint32_t stride = 0;
 };
 
-// Uses the item assets already referenced by recipes: every craftable item
-// shows up in at least one output or requirement.
-bool findItemTemplate(const std::string& item, bool requirement, ItemTemplate* out) {
+std::uint32_t element_stride(bool requirement) {
+    return requirement ? sn2kube::layout::FCraftingRecipeRequirement::Size
+                       : sn2kube::layout::FCraftingRecipeOutput::Size;
+}
+
+bool itemNameMatches(const std::string& name, const std::string& item) {
+    if (name == item) {
+        return true;
+    }
+    return name.size() > item.size() &&
+           name.compare(name.size() - item.size(), item.size(), item) == 0;
+}
+
+// Copies a soft-object reference from any recipe element that mentions the
+// item. Items that no recipe references (e.g. world-only resources) are built
+// from their asset path through FName::FName, which is what
+// FSoftObjectPath::GetAssetName reads back.
+bool buildItemElement(const std::string& item, std::uint32_t stride,
+                      ItemElement* out) {
     if (item.empty() || out == nullptr) {
         return false;
     }
-    std::vector<const void*> recipes;
-    if (collectRecipes(&recipes) < 0) {
-        return false;
-    }
-    const std::uint32_t offset =
-        requirement ? sn2kube::layout::UUWECraftingRecipe::Requirements
-                    : sn2kube::layout::UUWECraftingRecipe::Output;
-    const std::uint32_t stride =
-        requirement ? sn2kube::layout::FCraftingRecipeRequirement::Size
-                    : sn2kube::layout::FCraftingRecipeOutput::Size;
-    const unsigned char* exact = nullptr;
-    const unsigned char* partial = nullptr;
-    for (const void* recipe : recipes) {
-        FArray array{};
-        std::memcpy(&array, static_cast<const unsigned char*>(recipe) + offset,
-                    sizeof(array));
-        if (array.data == nullptr || array.num <= 0 || array.num > 256 ||
-            !readablePointer(array.data)) {
-            continue;
-        }
-        for (int32_t i = 0; i < array.num; ++i) {
-            const auto* element = static_cast<const unsigned char*>(array.data) +
-                                  static_cast<std::size_t>(i) * stride;
-            const std::string name = softObjectName(element);
-            if (name == item) {
-                exact = element;
-                break;
-            }
-            if (partial == nullptr && name.find(item) != std::string::npos) {
-                partial = element;
-            }
-        }
-        if (exact != nullptr) {
-            break;
-        }
-    }
-    const unsigned char* found = exact != nullptr ? exact : partial;
-    if (found == nullptr) {
-        return false;
-    }
-    out->bytes.assign(found, found + stride);
     out->stride = stride;
+    std::memset(out->bytes, 0, sizeof(out->bytes));
+    const unsigned char* found = nullptr;
+    std::vector<const void*> recipes;
+    if (collectRecipes(&recipes) >= 0) {
+        const std::uint32_t offsets[2] = {
+            sn2kube::layout::UUWECraftingRecipe::Output,
+            sn2kube::layout::UUWECraftingRecipe::Requirements};
+        const std::uint32_t strides[2] = {
+            sn2kube::layout::FCraftingRecipeOutput::Size,
+            sn2kube::layout::FCraftingRecipeRequirement::Size};
+        for (int pass = 0; pass < 2 && found == nullptr; ++pass) {
+            for (const void* recipe : recipes) {
+                FArray array{};
+                std::memcpy(&array,
+                            static_cast<const unsigned char*>(recipe) + offsets[pass],
+                            sizeof(array));
+                if (array.data == nullptr || array.num <= 0 || array.num > 256 ||
+                    !readablePointer(array.data)) {
+                    continue;
+                }
+                for (int32_t i = 0; i < array.num; ++i) {
+                    const auto* element =
+                        static_cast<const unsigned char*>(array.data) +
+                        static_cast<std::size_t>(i) * strides[pass];
+                    if (itemNameMatches(softObjectName(element), item)) {
+                        found = element;
+                        break;
+                    }
+                }
+                if (found != nullptr) {
+                    break;
+                }
+            }
+        }
+    }
+    if (found != nullptr) {
+        std::memcpy(out->bytes, found, 0x30);
+        return true;
+    }
+    if (g_fnameCtor == nullptr) {
+        return false;
+    }
+    const std::wstring wide(item.begin(), item.end());
+    g_fnameCtor(out->bytes, wide.c_str());
     return true;
 }
 
@@ -852,14 +871,13 @@ bool writeRecipeItems(const void* recipe, std::uint32_t offset, bool requirement
         }
         std::size_t at = 0;
         for (const auto& [item, count] : items) {
-            ItemTemplate element;
-            if (!findItemTemplate(item, requirement, &element) ||
-                element.bytes.size() < stride) {
+            ItemElement element;
+            if (!buildItemElement(item, stride, &element)) {
                 logLine(SN2_LOG_WARN, "unknown item: " + item);
                 g_free(data);
                 return false;
             }
-            std::memcpy(data + at, element.bytes.data(), stride);
+            std::memcpy(data + at, element.bytes, stride);
             std::memcpy(data + at + 0x28, &count, sizeof(count));
             at += stride;
         }
@@ -884,8 +902,8 @@ bool appendRecipeItem(const void* recipe, std::uint32_t offset, bool requirement
     if (recipe == nullptr || count <= 0) {
         return false;
     }
-    ItemTemplate element;
-    if (!findItemTemplate(item, requirement, &element)) {
+    ItemElement element;
+    if (!buildItemElement(item, element_stride(requirement), &element)) {
         logLine(SN2_LOG_WARN, "append: item not found: " + item);
         return false;
     }
@@ -904,7 +922,7 @@ bool appendRecipeItem(const void* recipe, std::uint32_t offset, bool requirement
                     static_cast<std::size_t>(old.num) * element.stride);
     }
     std::memcpy(data + static_cast<std::size_t>(old.num) * element.stride,
-                element.bytes.data(), element.stride);
+                element.bytes, element.stride);
     std::memcpy(data + static_cast<std::size_t>(old.num) * element.stride + 0x28,
                 &count, sizeof(count));
     if (old.data != nullptr && g_free != nullptr && recipeWasAdded(recipe)) {
