@@ -65,6 +65,22 @@ using StartCraftingFn = void (*)(void* self, void* recipe, void* iface_object,
                                  void* iface_ptr, void* crafting_component,
                                  bool force);
 GetAllRecipesFn g_getAllRecipes = nullptr;
+using InitializeFn = void (*)(void* self, void* worldContext);
+using InitializeFilteredFn = void (*)(void* self, void* category,
+                                       void* worldContext, bool onlyBuilder);
+using InitializeOverrideFn = void (*)(void* self, void* worldContext,
+                                      const void* overrideInventories);
+using IsUnlockedFn = bool (*)(const void* recipe, const void* playerState);
+IsUnlockedFn g_originalIsUnlocked = nullptr;
+bool detourIsUnlocked(const void* recipe, const void* playerState);
+InitializeFn g_originalInitialize = nullptr;
+InitializeFilteredFn g_originalInitializeFiltered = nullptr;
+InitializeOverrideFn g_originalInitializeOverride = nullptr;
+void detourInitialize(void* self, void* worldContext);
+void detourInitializeFiltered(void* self, void* category, void* worldContext,
+                              bool onlyBuilder);
+void detourInitializeOverride(void* self, void* worldContext,
+                              const void* overrideInventories);
 void** g_engineSlot = nullptr;
 GetPathNameFn g_getPathName = nullptr;
 FreeFn g_free = nullptr;
@@ -690,6 +706,18 @@ const void* cloneRecipe(const void* template_recipe, const std::string& new_name
                 bytes + sn2kube::layout::UUWECraftingRecipe::Name,
                 sn2kube::layout::UUWECraftingRecipe::Size -
                     sn2kube::layout::UUWECraftingRecipe::Name);
+    // UUWECraftingRecipe::DefaultRecipeState (row 240, PDB layout) defaults to
+    // "locked"; clones must be unlocked or the menu drops them.
+    {
+        const unsigned char template_state = bytes[240];
+        auto* clone_bytes =
+            const_cast<unsigned char*>(static_cast<const unsigned char*>(clone));
+        clone_bytes[240] = 1;
+        logFormat(SN2_LOG_INFO,
+                  "clone unlock state: template=%d clone=%d",
+                  static_cast<int>(template_state),
+                  static_cast<int>(clone_bytes[240]));
+    }
 
     auto deepCopyArray = [&](std::uint32_t offset, std::uint32_t stride) {
         auto* field = const_cast<unsigned char*>(
@@ -1272,6 +1300,58 @@ void runScripts() {
     logFormat(SN2_LOG_INFO, "scripts: ran %zu file(s)", files.size());
 }
 
+// The crafting menu snapshots the registry when this view model initialises,
+// which happens before the first world tick. Run the scripts first so the
+// registry detour already returns the added recipes.
+void ensureScripts() {
+    if (!g_scripts_ran && g_getAllRecipes != nullptr) {
+        initScripts();
+        runScripts();
+    }
+}
+
+bool detourIsUnlocked(const void* recipe, const void* playerState) {
+    if (recipe != nullptr) {
+        for (const void* added : g_added_recipes) {
+            if (added == recipe) {
+                static bool logged = false;
+                if (!logged) {
+                    logged = true;
+                    logLine(SN2_LOG_INFO, "unlock check: custom recipe forced unlocked");
+                }
+                return true;
+            }
+        }
+    }
+    if (g_originalIsUnlocked != nullptr) {
+        return g_originalIsUnlocked(recipe, playerState);
+    }
+    return false;
+}
+
+void detourInitialize(void* self, void* worldContext) {
+    ensureScripts();
+    if (g_originalInitialize != nullptr) {
+        g_originalInitialize(self, worldContext);
+    }
+}
+
+void detourInitializeFiltered(void* self, void* category, void* worldContext,
+                              bool onlyBuilder) {
+    ensureScripts();
+    if (g_originalInitializeFiltered != nullptr) {
+        g_originalInitializeFiltered(self, category, worldContext, onlyBuilder);
+    }
+}
+
+void detourInitializeOverride(void* self, void* worldContext,
+                              const void* overrideInventories) {
+    ensureScripts();
+    if (g_originalInitializeOverride != nullptr) {
+        g_originalInitializeOverride(self, worldContext, overrideInventories);
+    }
+}
+
 void worldTickProbe(void* world, int32_t /*tick_type*/, float /*delta*/,
                     void* /*user*/) {
     static std::atomic<int> ticks{0};
@@ -1280,21 +1360,6 @@ void worldTickProbe(void* world, int32_t /*tick_type*/, float /*delta*/,
     // (main menu). Doing it during a level load crashes on 0.2.0.2.
     if (n >= 600 && !g_scripts_ran && world != nullptr && g_getNetMode != nullptr &&
         g_getNetMode(world) == 0) {
-        static bool hookTried = false;
-        if (!hookTried && g_api != nullptr && g_api->hook_install != nullptr &&
-            g_originalGetAllRecipes == nullptr && g_getAllRecipes != nullptr) {
-            hookTried = true;
-            void* original = nullptr;
-            if (g_api->hook_install("USN2AssetRegistry::GetAllCraftingRecipes",
-                                    reinterpret_cast<void*>(g_getAllRecipes),
-                                    reinterpret_cast<void*>(&detourGetAllRecipes),
-                                    &original) == 0) {
-                g_originalGetAllRecipes = reinterpret_cast<GetAllRecipesFn>(original);
-                logLine(SN2_LOG_INFO, "recipe registry hook installed (late)");
-            } else {
-                logLine(SN2_LOG_WARN, "cannot hook GetAllCraftingRecipes");
-            }
-        }
         probeRecipes();
     }
     if (!g_scripts_ran) {
@@ -1502,9 +1567,7 @@ SN2_PLUGIN_ENTRY(api) {
                 logLine(SN2_LOG_WARN, "cannot hook StartCrafting");
             }
         }
-        // The registry hook is installed from the first world tick instead of
-        // here, so it never runs during the initial asset scan.
-        constexpr bool kEnableRecipeHook = false;
+        constexpr bool kEnableRecipeHook = true;
         void* original = nullptr;
         if (kEnableRecipeHook && api->hook_install("USN2AssetRegistry::GetAllCraftingRecipes",
                               reinterpret_cast<void*>(g_getAllRecipes),
@@ -1517,6 +1580,55 @@ SN2_PLUGIN_ENTRY(api) {
             logLine(SN2_LOG_WARN,
                     "cannot hook GetAllCraftingRecipes; removal disabled");
         }
+        void* initialize =
+            api->resolve_symbol("USN2RecipesListViewModel::Initialize");
+        if (initialize != nullptr) {
+            void* originalInitialize = nullptr;
+            if (api->hook_install("USN2RecipesListViewModel::Initialize",
+                                  initialize,
+                                  reinterpret_cast<void*>(&detourInitialize),
+                                  &originalInitialize) == 0) {
+                g_originalInitialize =
+                    reinterpret_cast<InitializeFn>(originalInitialize);
+                logLine(SN2_LOG_INFO, "recipes view model hook installed");
+            } else {
+                logLine(SN2_LOG_WARN, "cannot hook RecipesListViewModel::Initialize");
+            }
+        }
+        auto hookVm = [&](const char* name, void* target, void* detour,
+                          void** original) {
+            if (target == nullptr) {
+                return;
+            }
+            if (api->hook_install(name, target, detour, original) == 0) {
+                logFormat(SN2_LOG_INFO, "hooked %s", name);
+            } else {
+                logFormat(SN2_LOG_WARN, "cannot hook %s", name);
+            }
+        };
+        auto hookUnlock = api->resolve_symbol(
+            "UUWECraftingStatics::IsRecipeUnlockedForPlayer");
+        if (hookUnlock != nullptr) {
+            void* originalUnlock = nullptr;
+            if (api->hook_install("UUWECraftingStatics::IsRecipeUnlockedForPlayer",
+                                  hookUnlock,
+                                  reinterpret_cast<void*>(&detourIsUnlocked),
+                                  &originalUnlock) == 0) {
+                g_originalIsUnlocked =
+                    reinterpret_cast<IsUnlockedFn>(originalUnlock);
+                logLine(SN2_LOG_INFO, "unlock check hook installed");
+            }
+        }
+        void* filtered =
+            api->resolve_symbol("USN2RecipesListViewModel::InitializeFiltered");
+        hookVm("USN2RecipesListViewModel::InitializeFiltered", filtered,
+               reinterpret_cast<void*>(&detourInitializeFiltered),
+               reinterpret_cast<void**>(&g_originalInitializeFiltered));
+        void* override =
+            api->resolve_symbol("USN2RecipesListViewModel::InitializeWithOverrideInventories");
+        hookVm("USN2RecipesListViewModel::InitializeWithOverrideInventories",
+               override, reinterpret_cast<void*>(&detourInitializeOverride),
+               reinterpret_cast<void**>(&g_originalInitializeOverride));
     }
 
     // Always log the recipe count once the world exists; the full list needs
