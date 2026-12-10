@@ -129,20 +129,22 @@ void logFormat(int level, const char* fmt, ...) {
 
 std::string objectPath(const void* object);
 
-void detourGetAllRecipes(FArray* out) {
+// The game's getter returns the constructed array (sret buffer) in RAX as
+// well; callers rely on that, so the detour must preserve it.
+FArray* detourGetAllRecipes(FArray* out) {
     if (g_originalGetAllRecipes == nullptr || out == nullptr) {
-        return;
+        return out;
     }
     if (g_inGetAll) {
         g_originalGetAllRecipes(out);
-        return;
+        return out;
     }
     g_inGetAll = true;
     g_originalGetAllRecipes(out);
     g_inGetAll = false;
 
     if (g_removed_recipes.empty() || out->data == nullptr || out->num <= 0) {
-        return;
+        return out;
     }
     auto** items = static_cast<void**>(out->data);
     int32_t kept = 0;
@@ -180,6 +182,7 @@ void detourGetAllRecipes(FArray* out) {
             out->max = total;
         }
     }
+    return out;
 }
 
 std::string objectPath(const void* object) {
@@ -924,6 +927,21 @@ void worldTickProbe(void* world, int32_t /*tick_type*/, float /*delta*/,
     // (main menu). Doing it during a level load crashes on 0.2.0.2.
     if (n >= 600 && !g_scripts_ran && world != nullptr && g_getNetMode != nullptr &&
         g_getNetMode(world) == 0) {
+        static bool hookTried = false;
+        if (!hookTried && g_api != nullptr && g_api->hook_install != nullptr &&
+            g_originalGetAllRecipes == nullptr && g_getAllRecipes != nullptr) {
+            hookTried = true;
+            void* original = nullptr;
+            if (g_api->hook_install("USN2AssetRegistry::GetAllCraftingRecipes",
+                                    reinterpret_cast<void*>(g_getAllRecipes),
+                                    reinterpret_cast<void*>(&detourGetAllRecipes),
+                                    &original) == 0) {
+                g_originalGetAllRecipes = reinterpret_cast<GetAllRecipesFn>(original);
+                logLine(SN2_LOG_INFO, "recipe registry hook installed (late)");
+            } else {
+                logLine(SN2_LOG_WARN, "cannot hook GetAllCraftingRecipes");
+            }
+        }
         probeRecipes();
     }
     if (!g_scripts_ran) {
@@ -1109,7 +1127,7 @@ SN2_PLUGIN_ENTRY(api) {
     if (api->hook_install != nullptr) {
         // The craft-start hook is disabled until its calling convention is
         // confirmed against the game; it crashed world load when enabled.
-        constexpr bool kEnableCraftHook = false;
+        constexpr bool kEnableCraftHook = true;
         void* crafting =
             kEnableCraftHook ? api->resolve_symbol("UUWECrafterComponent::StartCrafting")
                              : nullptr;
