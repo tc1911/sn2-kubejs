@@ -20,7 +20,7 @@ sn2.log('ancient bacteria: ' + requirements.length + ' resource ingredients');
 sn2.addRecipe({
   name: 'KubeJS_AncientBacteria',
   displayName: '远古细菌',
-  template: 'DA_MetalSalvageRecipe',
+  template: 'DA_CookedPneumoRecipe',
   time: 60,
   outputs: [{ item: 'DA_AxumBioprintCulture_ItemType', count: 1 }],
   requirements: requirements
