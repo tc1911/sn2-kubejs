@@ -23,6 +23,13 @@
 
 #include "recipe_layout.h"
 
+// SN2KJS_VERSION comes from CMakeLists.txt (PROJECT_VERSION), so the log line,
+// the manifest and the target version cannot drift apart again. The fallback is
+// for anyone building this file outside the project.
+#ifndef SN2KJS_VERSION
+#define SN2KJS_VERSION "unknown"
+#endif
+
 #include "../third_party/duktape/duktape.h"
 
 namespace {
@@ -1702,6 +1709,6 @@ SN2_PLUGIN_ENTRY(api) {
     api->register_command("recipe-count", "print the crafting recipe count",
                           &commandRecipeCount, nullptr);
 
-    logLine(SN2_LOG_INFO, "kubejs 0.1.0 loaded (phase 0: recipe discovery)");
+    logFormat(SN2_LOG_INFO, "kubejs %s loaded (phase 0: recipe discovery)", SN2KJS_VERSION);
     return 0;
 }
