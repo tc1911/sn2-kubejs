@@ -37,7 +37,7 @@ sn2.setTime('DA_GrapheneIngot_Processor_Recipe', 30)   // 秒
 sn2.setOutput('DA_CookedPneumoRecipe', 0, 2)          // 配方, 产出下标, 数量
 sn2.setRequirement('DA_CookedPneumoRecipe', 0, 3)     // 配方, 材料下标, 数量
 sn2.removeRecipe('DA_CookedSeaOliveRecipe')           // 从配方列表里移除（按名称过滤）
-sn2.addRecipe('DA_CookedPneumoRecipe', 'KubeJS_TestRecipe')  // 克隆现有配方
+sn2.addRecipe('DA_CookedPneumoRecipe', 'KubeJS_TestRecipe')  // 克隆现有配方（只进注册表，蓝图页不显示）
 
 // 从零定义配方：未写的字段沿用 template
 sn2.addRecipe({
@@ -72,7 +72,12 @@ sn2.onCraftStart(fn(recipe))      // 开始合成时回调
 完整资产名（`DA_TarGraphene_ItemType`），也可以是唯一子串（`TarGraphene`）；物品
 模板从现有配方引用的资产里查找。
 
-示例见 [`scripts/example.js`](scripts/example.js)。修改直接写进内存里的配方对象，
+**注意：克隆出来的配方进不了蓝图页。** 它只在 `GetAllCraftingRecipes` 的返回值
+（控制台 `recipes`）里，`USN2RecipesListViewModel::Initialize` 不会把它排进分组，
+换模板/名字/产物都不行。要新增可合成条目，只能**改造一条现有配方**（见下方案例）。
+
+示例见 [`scripts/example.js`](scripts/example.js)。对已有配方调用 `setName` /
+`setTime` / `setRequirements` / `setOutputs` 是直接改内存里的配方对象，蓝图页和
 合成菜单会立刻采用。
 
 ## 案例：远古细菌（[`scripts/ancient-bacteria.js`](scripts/ancient-bacteria.js)）
@@ -86,8 +91,8 @@ sn2.onCraftStart(fn(recipe))      // 开始合成时回调
 - 改造目标 `DA_BasicFirstAidKitRecipe`（基础急救包）：`setName` 改成「远古细菌」、
   `setTime` 60 秒、`setRequirements` 塑钢锭 / 阿克苏姆锭 / 传导晶体 / 生物搪瓷
   各 1、`setOutputs` 为 `DA_AxumBioprintCulture_ItemType` ×1。
-- **图标和模型跟着原配方走**：蓝图页里这条配方显示的是急救包的美术资源，
-  只有名字、材料、产出、耗时是新写的。实测确认（用户目视）。
+- **图标和模型沿用原配方的资产**：蓝图页里这条配方仍显示急救包的美术资源，
+  只有名字、材料、产出、耗时是新写的（图标未单独验证）。
   但**这不是「没有图标槽位」**：`UUWECraftingRecipe` 有 `Thumbnail` 字段，
   `TSoftObjectPtr<UTexture2D>` 类型，`+0x90`（见 `src/recipe_layout.h`）。
   没改它的原因是脚本 API 没有写这个字段的方法，不是它不存在。
@@ -146,7 +151,7 @@ cmake --build build
 
 - **P1** 只读 API：脚本里能遍历配方、读输入/输出/时间/分类。
 - **P2** 修改现有配方（输入、输出、耗时、解锁条件），脚本热重载。
-- **P3** 新增/删除配方（克隆现有资产生成新条目）。
+- **P3** 删除配方；新增走「改造现有配方」（克隆对象只在注册表里，蓝图页不显示）。
 - **P4** 事件：`on_craft_start` / `on_craft_complete`。
 
 脚本语言计划用 **QuickJS**（静态链接），写法对齐 KubeJS：
