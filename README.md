@@ -75,6 +75,28 @@ sn2.onCraftStart(fn(recipe))      // 开始合成时回调
 示例见 [`scripts/example.js`](scripts/example.js)。修改直接写进内存里的配方对象，
 合成菜单会立刻采用。
 
+## 案例：远古细菌（[`scripts/ancient-bacteria.js`](scripts/ancient-bacteria.js)）
+
+实测通过的完整流程，也是「为什么不用 `addRecipe`」的答案：
+
+- **运行时克隆的配方进不了合成界面**。`addRecipe` 克隆出来的对象在
+  `GetAllCraftingRecipes` 返回值里（控制台 `recipes` 能看到），但
+  `USN2RecipesListViewModel::Initialize` 不会把它排进蓝图页的分组。
+  换模板、换名字都不行，所以路线改成**改造一条现有配方**。
+- 改造目标 `DA_BasicFirstAidKitRecipe`（基础急救包）：`setName` 改成「远古细菌」、
+  `setTime` 60 秒、`setRequirements` 塑钢锭 / 阿克苏姆锭 / 传导晶体 / 生物搪瓷
+  各 1、`setOutputs` 为 `DA_AxumBioprintCulture_ItemType` ×1。
+- **图标和模型跟着原配方走**：蓝图页里这条配方显示的是急救包的美术资源，
+  只有名字、材料、产出、耗时是新写的。实测确认（用户目视）。
+  但**这不是「没有图标槽位」**：`UUWECraftingRecipe` 有 `Thumbnail` 字段，
+  `TSoftObjectPtr<UTexture2D>` 类型，`+0x90`（见 `src/recipe_layout.h`）。
+  没改它的原因是脚本 API 没有写这个字段的方法，不是它不存在。
+  想换图标，得给 `setThumbnail` 补一条写 `TSoftObjectPtr` 的路径
+  （比写 `FText` 麻烦：目标是软指针，要构造 `FSoftObjectPath` 再赋进去）。
+- 验证方式：控制台日志只打印 `objectPath()` 末段（`DA_BasicFirstAidKitRecipe`），
+  **看不到改名**，不能据此判断失败；正确判据是进游戏打开蓝图页目视确认。
+  注意控制台开着会吞掉所有按键（`Tab`/`M` 都失效），先关掉再按 `Tab`。
+
 ## 配方结构（自动生成）
 
 `src/recipe_layout.h` 由 `Subnautica2_Loader/tools/pdb_layout.py` 从游戏 PDB 生成：
